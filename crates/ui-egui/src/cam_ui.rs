@@ -773,7 +773,9 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
 
 /// Runs a command with this window's tool library, if it has one of its own.
 fn run(app: &mut SolveApp, id: &str, mut p: Value) -> Result<Value, String> {
-    if let (Some(library), Some(o)) = (&app.manufacture.library, p.as_object_mut()) {
+    if id != "cam.op.set_enabled"
+        && let (Some(library), Some(o)) = (&app.manufacture.library, p.as_object_mut())
+    {
         o.insert("library".into(), json!(library));
     }
     app.manufacture.listing = None;
@@ -866,6 +868,14 @@ pub fn simulate_setup(app: &mut SolveApp, setup: u64) {
             app.manufacture.error = Some(e.to_string());
         }
     }
+}
+
+/// Rebuilds every setup's toolpaths even if the design has not changed.
+pub fn recalculate(app: &mut SolveApp) {
+    app.manufacture.cache = None;
+    app.manufacture.show_paths = true;
+    // A cold refresh also clears simulation and stock and advances the stock stamp.
+    refresh(app);
 }
 
 /// Works the toolpaths and the setups' frames out again when the design has changed.
@@ -1335,6 +1345,7 @@ fn wide_width() -> f32 {
 #[derive(Default)]
 struct Asked {
     run: Vec<(&'static str, Value)>,
+    recalculate: bool,
     new_tool: bool,
     form: Option<Form>,
     /// An operation to open for editing: its setup and itself, as listed.
@@ -1511,6 +1522,13 @@ fn manufacture_window(
                 if cam.stock.is_some() {
                     ui.checkbox(&mut cam.show_stock, "Simulated stock");
                 }
+                if ui
+                    .add_enabled(listed["setups"].as_array().is_some_and(|setups| !setups.is_empty()), egui::Button::new("Recalculate All"))
+                    .on_hover_text("Work every setup's toolpaths out again")
+                    .clicked()
+                {
+                    asked.recalculate = true;
+                }
             });
             ui.add_space(4.0);
             let setups = listed["setups"].as_array().cloned().unwrap_or_default();
@@ -1520,6 +1538,8 @@ fn manufacture_window(
             for setup in &setups {
                 let id = setup["id"].as_u64().unwrap_or(0);
                 // Each setup in a frame of its own, with its operations.
+                let operations = || setup["operations"].as_array().into_iter().flatten();
+                let has_ops = operations().any(|op| op["disabled"] != true);
                 egui::Frame::group(ui.style()).inner_margin(8.0).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(text(setup, "name")).strong());
@@ -1527,7 +1547,6 @@ fn manufacture_window(
                         if ui.small_button("Edit").clicked() {
                             asked.form = setup_form(setup);
                         }
-                        let has_ops = setup["operations"].as_array().is_some_and(|o| !o.is_empty());
                         if ui.add_enabled(has_ops, egui::Button::new("Simulate").small()).clicked() {
                             asked.simulate = Some(id);
                         }
@@ -1538,19 +1557,20 @@ fn manufacture_window(
                     if let Some(e) = setup.get("error").and_then(Value::as_str) {
                         ui.label(RichText::new(e).color(t.error));
                     }
-                    for op in setup["operations"].as_array().into_iter().flatten() {
+                    for op in operations() {
                         ui.horizontal(|ui| {
                             ui.add_space(12.0);
-                            ui.label(format!("{}  ({}, T{})", text(op, "name"), text(op, "kind"), op["tool"].as_u64().unwrap_or(0)));
-                            match op.get("error").and_then(Value::as_str) {
-                                Some(e) => {
-                                    ui.label(RichText::new(e).color(t.error));
-                                }
-                                None => {
-                                    ui.label(
-                                        RichText::new(format!("{:.1} min", op["toolpath"]["cut_minutes"].as_f64().unwrap_or(0.0))).color(t.text_dim),
-                                    );
-                                }
+                            let disabled = op["disabled"] == true;
+                            let label = RichText::new(format!("{}  ({}, T{})", text(op, "name"), text(op, "kind"), op["tool"].as_u64().unwrap_or(0)));
+                            ui.label(if disabled { label.color(t.text_dim) } else { label });
+                            if disabled {
+                                ui.label(RichText::new("Disabled").color(t.text_dim));
+                            } else if let Some(e) = op.get("error").and_then(Value::as_str) {
+                                ui.label(RichText::new(e).color(t.error));
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("{:.1} min", op["toolpath"]["cut_minutes"].as_f64().unwrap_or(0.0))).color(t.text_dim),
+                                );
                             }
                             for (label, by) in [("Up", -1), ("Down", 1)] {
                                 if ui.small_button(label).clicked() {
@@ -1561,7 +1581,7 @@ fn manufacture_window(
                                 asked.edit_op = Some((setup.clone(), op.clone()));
                             }
                             if ui
-                                .add_enabled(op.get("error").is_none(), egui::Button::new("Post").small())
+                                .add_enabled(!disabled && op.get("error").is_none(), egui::Button::new("Post").small())
                                 .on_hover_text("Write this operation alone as G-code")
                                 .clicked()
                                 && let Some(op_id) = op["id"].as_u64()
@@ -1571,14 +1591,25 @@ fn manufacture_window(
                             if ui.small_button("Remove").clicked() {
                                 asked.run.push(("cam.op.remove", json!({ "setup": id, "op": op["id"] })));
                             }
+                            let (label, tip) = if disabled {
+                                ("Enable", "Cut this operation again")
+                            } else {
+                                ("Disable", "Leave this operation out of the program")
+                            };
+                            if ui.small_button(label).on_hover_text(tip).clicked() {
+                                asked.run.push(("cam.op.set_enabled", json!({ "setup": id, "op": op["id"], "enabled": !disabled })));
+                            }
                         });
                     }
                     // The setup's whole program: the one thing everything here leads to.
                     ui.add_space(6.0);
-                    let has_ops = setup["operations"].as_array().is_some_and(|o| !o.is_empty());
+                    let can_post = has_ops && operations().all(|op| op["disabled"] == true || op.get("error").is_none());
                     let label = RichText::new(format!("Post Process  ({})", text(setup, "post"))).strong().size(14.0).color(t.text);
                     let button = egui::Button::new(label).fill(t.accent_soft).min_size(egui::vec2(ui.available_width(), 32.0));
-                    if ui.add_enabled(has_ops, button).on_hover_text("Write every operation of this setup, in order, as one G-code program").clicked()
+                    if ui
+                        .add_enabled(can_post, button)
+                        .on_hover_text("Write every enabled operation of this setup, in order, as one G-code program")
+                        .clicked()
                     {
                         asked.post = Some((id, None, text(setup, "post")));
                     }
@@ -1635,6 +1666,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     app.manufacture = cam;
     for (id, p) in std::mem::take(&mut asked.run) {
         app.manufacture.error = run(app, id, p).err();
+    }
+    if asked.recalculate {
+        recalculate(app);
     }
     if asked.new_tool {
         start(app, "cam.tool.define");
