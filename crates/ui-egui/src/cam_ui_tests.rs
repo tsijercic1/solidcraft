@@ -113,7 +113,7 @@ fn selected_faces_become_the_operation_s_geometry() {
     h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10})).unwrap();
     define_tool(&mut h);
     fill(&mut h, "cam.setup.create", |_| {});
-    let top = solidcraft_engine::geom::Vec3::new(30.0, 20.0, 10.0);
+    let top = solidcore_record::Vec3::new(30.0, 20.0, 10.0);
     h.app.session.selection = crate::dialogs::face_sel(&h.app.session, top).into_iter().collect();
     assert_eq!(h.app.session.selection.len(), 1);
     // Nothing is typed: the outline and both heights come from the face and its body.
@@ -181,7 +181,7 @@ fn simulate_reports_in_the_window_until_the_design_changes() {
     h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10})).unwrap();
     define_tool(&mut h);
     fill(&mut h, "cam.setup.create", |_| {});
-    let top = solidcraft_engine::geom::Vec3::new(30.0, 20.0, 10.0);
+    let top = solidcore_record::Vec3::new(30.0, 20.0, 10.0);
     h.app.session.selection = crate::dialogs::face_sel(&h.app.session, top).into_iter().collect();
     fill(&mut h, "cam.op.contour", |_| {});
     h.frames(2);

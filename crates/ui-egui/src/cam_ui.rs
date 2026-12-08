@@ -7,11 +7,12 @@
 
 use egui::{RichText, Stroke};
 use serde_json::{Value, json};
-use solidcraft_engine::geom::Vec3;
+use solidcore_record::Vec3;
+use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
-use crate::theme::Tokens;
 use crate::viewport::Proj;
+use solidcraft_theme::Tokens;
 
 const TOOL_KINDS: [&str; 3] = ["flat", "ball", "drill"];
 const SIDES: [&str; 3] = ["outside", "inside", "on"];
@@ -274,11 +275,11 @@ pub fn stock_scene(app: &SolveApp, sc: &mut crate::gpu::GpuScene) {
     for (tri, mark) in stock_triangles(field) {
         let [a, b, c] = tri;
         let n = (b - a).cross(c - a).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0)).to_f32();
-        let colour = rgba(match mark {
+        let colour = sc.color(rgba(match mark {
             StockMark::Fine => t.body,
             StockMark::Gouge => t.error,
             StockMark::Leftover => t.warning,
-        });
+        }));
         for p in tri {
             sc.tri(p.to_f32(), n, colour);
         }
@@ -391,7 +392,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             .map(|f| f.name.clone())
             .unwrap_or_default();
         let faces = selected_faces(app);
-        let has_bodies = !app.session.world_state().bodies.is_empty();
+        let has_bodies = app.session.world_state().is_ok_and(|st| !st.bodies.is_empty());
         Form::Op(Box::new(OpForm {
             kind,
             filled_for: String::new(),
@@ -449,7 +450,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             name: String::new(),
             axis: 0,
             // With a body to put a box round: the stock's top at its lowest X and Y.
-            origin: if app.session.world_state().bodies.is_empty() { 2 } else { 0 },
+            origin: if app.session.world_state().is_ok_and(|st| st.bodies.is_empty()) { 2 } else { 0 },
             anchors: [0, 0, 2],
             point: ["0".into(), "0".into(), "0".into()],
             side: String::new(),
@@ -1273,26 +1274,30 @@ struct Dock {
 /// when it is taller than the viewport. → whether it stays open, and where it was drawn.
 fn docked_panel(
     ctx: &egui::Context,
+    layout: crate::ui_kit::LayoutMode,
     id: &str,
     title: &str,
     dock: Dock,
     folded: &mut bool,
     body: impl FnOnce(&mut egui::Ui),
 ) -> (bool, Option<egui::Rect>) {
-    use crate::frame::{DIALOG_WIDE_MAX_W, Width};
     let t = Tokens::get();
-    let frame = crate::frame::dock_frame(ctx, crate::frame::Side::Right);
-    let margin = frame.inner_margin.leftf() + frame.inner_margin.rightf() + 2.0 * frame.stroke.width;
+    let frame = crate::ui_kit::Panel::feature_frame(ctx, layout, crate::frame::Side::Right);
+    let margin = frame.total_margin().sum().x + 2.0 * frame.stroke.width;
+    let width = wide_width();
+    let min_w = 480.0 - margin;
+    let viewport =
+        egui::Rect::from_min_max(egui::pos2(dock.anchor.x - width, dock.anchor.y), egui::pos2(dock.anchor.x, dock.anchor.y + dock.max_height));
     let mut keep = true;
-    let response = crate::frame::docked(RichText::new(title).strong().size(13.0), egui::Id::new(id), dock.anchor, dock.max_height, Width::Wide)
-        .frame(frame)
+    let response = crate::ui_kit::Panel::new(title, egui::Id::unique(id), dock.anchor, viewport, crate::frame::Side::Right, frame)
+        .width(width)
+        .actions("", "Close")
+        .window(ctx)
         .show(ctx, |ui| {
             // Long texts (errors, notes) wrap instead of widening the panel.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            let min_w = 480.0 - margin;
             ui.set_min_width(min_w);
-            ui.set_max_width(DIALOG_WIDE_MAX_W - margin);
-            let total = crate::frame::content_width(ui, egui::Id::new((id, "w")), min_w);
+            ui.set_max_width((width - margin).max(min_w));
             ui.horizontal(|ui| {
                 if ui
                     .add(egui::Button::new(RichText::new(if *folded { "+" } else { "−" }).size(14.0)).frame(false))
@@ -1303,7 +1308,7 @@ fn docked_panel(
                 }
                 ui.label(RichText::new(title).strong().size(12.5));
                 let width = ui.spacing().interact_size.x;
-                crate::frame::right_aligned(ui, total, width, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let close = egui::Button::new(RichText::new("×").size(14.0).color(t.text_dim)).frame(false).min_size(egui::vec2(width, 0.0));
                     if ui.add(close).on_hover_text("Close").clicked() {
                         keep = false;
@@ -1315,11 +1320,15 @@ fn docked_panel(
             }
             ui.add_space(2.0);
             let height = (dock.max_height - ui.min_rect().height() - 28.0).max(80.0);
-            // A sizing pass offers almost no height to an auto-sized window: give the body the viewport's.
             egui::ScrollArea::vertical().id_salt((id, "body")).min_scrolled_height(height).max_height(height).show(ui, body);
-            crate::frame::remember_width(ui, egui::Id::new((id, "w")));
         });
     (keep, response.map(|r| r.response.rect))
+}
+
+/// The width a docked table card takes: the form card's width three times over, as the app's
+/// wide command dialogs do.
+fn wide_width() -> f32 {
+    Tokens::get().form_card_width * 3.0
 }
 
 /// What a window asks for once it has been drawn.
@@ -1382,10 +1391,18 @@ fn tool_table(ui: &mut egui::Ui, id: &str, tools: &[Value], library: bool, picke
 
 /// The Tool Library window: the machine's tools, which every design can use. Pick a tool to
 /// change or remove it; a form appears only for New Tool and Edit.
-fn tools_window(ctx: &egui::Context, cam: &mut CamUi, library: &Value, lists: &Choices, dock: Dock, asked: &mut Asked) {
+fn tools_window(
+    ctx: &egui::Context,
+    layout: crate::ui_kit::LayoutMode,
+    cam: &mut CamUi,
+    library: &Value,
+    lists: &Choices,
+    dock: Dock,
+    asked: &mut Asked,
+) {
     let t = Tokens::get();
     let mut folded = cam.tools_folded;
-    let (open, _) = docked_panel(ctx, "sc_cam_tools", "TOOL LIBRARY", dock, &mut folded, |ui| {
+    let (open, _) = docked_panel(ctx, layout, "sc_cam_tools", "TOOL LIBRARY", dock, &mut folded, |ui| {
         {
             // Everything is as wide as the panel, never wider: tables scroll inside it.
             ui.set_max_width(ui.available_width());
@@ -1470,6 +1487,7 @@ fn tools_window(ctx: &egui::Context, cam: &mut CamUi, library: &Value, lists: &C
 /// The Manufacture window: setups with their operations, what is drawn, and the open setup or operation form.
 fn manufacture_window(
     ctx: &egui::Context,
+    layout: crate::ui_kit::LayoutMode,
     cam: &mut CamUi,
     listed: &Value,
     lists: &Choices,
@@ -1479,7 +1497,7 @@ fn manufacture_window(
 ) {
     let t = Tokens::get();
     let mut folded = cam.folded;
-    let (open, rect) = docked_panel(ctx, "sc_cam_window", "MANUFACTURE", dock, &mut folded, |ui| {
+    let (open, rect) = docked_panel(ctx, layout, "sc_cam_window", "MANUFACTURE", dock, &mut folded, |ui| {
         {
             if let Some(e) = &cam.error {
                 ui.label(RichText::new(e).color(t.error));
@@ -1606,12 +1624,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let max_height = vp.bottom() - top - 8.0;
     let mut asked = Asked::default();
     let mut cam = std::mem::take(&mut app.manufacture);
+    let layout = app.ui.layout;
     if cam.open {
-        manufacture_window(ctx, &mut cam, &listed, &lists, &selected, Dock { anchor: egui::pos2(right, top), max_height }, &mut asked);
+        manufacture_window(ctx, layout, &mut cam, &listed, &lists, &selected, Dock { anchor: egui::pos2(right, top), max_height }, &mut asked);
     }
     if cam.tools_open {
-        let beside = if cam.open { cam.panel.map_or(right - crate::frame::DIALOG_WIDE_MAX_W, |r| r.left()) - 6.0 } else { right };
-        tools_window(ctx, &mut cam, &library, &lists, Dock { anchor: egui::pos2(beside, top), max_height }, &mut asked);
+        let beside = if cam.open { cam.panel.map_or(right - wide_width(), |r| r.left()) - 6.0 } else { right };
+        tools_window(ctx, layout, &mut cam, &library, &lists, Dock { anchor: egui::pos2(beside, top), max_height }, &mut asked);
     }
     app.manufacture = cam;
     for (id, p) in std::mem::take(&mut asked.run) {

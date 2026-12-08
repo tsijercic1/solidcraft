@@ -73,9 +73,9 @@ fn ref_record() -> String {
     out
 }
 
-/// A variant with a field that refers to a sketch (a field named `*sketch*` holding an id, sketch
-/// points or loft sections) must report it from `input_sketches`, or deleting the sketch leaves
-/// the feature broken. New variants are caught by the walk's exhaustive match; this catches a
+/// A variant with a field that refers to a sketch (a `SketchId`, sketch points or loft
+/// sections) must report it from `input_sketches`, or deleting the sketch leaves the feature
+/// broken. New variants are caught by the walk's exhaustive match; this catches a
 /// sketch field added to an existing variant (its fixture has to set it).
 /// Per fixture (with every reference and position set): the fields `transform_geometry` changes
 /// under a turn and a shift (every point, direction and plane it maps), the face points that name
@@ -107,7 +107,7 @@ fn geometry_record() -> String {
             out += &format!("  profiles: {}\n", profiles.join(", "));
         }
         if let Some(p) = kind.point_expr() {
-            out += &format!("  placement: {}\n", p.join(", "));
+            out += &format!("  placement: {}\n", p.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", "));
         }
     }
     out
@@ -151,8 +151,8 @@ fn input_sketches_lists_every_variant_with_a_sketch_field() {
             variant = t.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase();
             continue;
         }
-        let Some((name, ty)) = t.strip_prefix("pub ").unwrap_or(t).split_once(':') else { continue };
-        let refers = (name.contains("sketch") && ty.contains("u64")) || ty.contains("SketchPoints") || ty.contains("LoftSection");
+        let Some((_, ty)) = t.strip_prefix("pub ").unwrap_or(t).split_once(':') else { continue };
+        let refers = ty.contains("SketchId") || ty.contains("SketchPoints") || ty.contains("LoftSection");
         if refers && !t.starts_with("//") && !with_sketch.contains(&variant) {
             with_sketch.push(variant.clone());
         }
@@ -175,6 +175,87 @@ fn geometry_matches_the_golden_record() {
 #[test]
 fn references_match_the_golden_record() {
     check_golden("golden_refs.txt", GOLDEN_REFS, &ref_record());
+}
+
+#[test]
+fn construction_names_follow_renames_in_every_definition() {
+    use crate::walk::{Ref, Walk};
+    use serde_json::json;
+
+    let axis = json!({"type": "axis", "name": "Old"});
+    let point = json!({"type": "construct_point", "name": "Old"});
+    // Construction plane references are keyed by id (#1134): a rename leaves them alone.
+    let plane = json!({"type": "plane", "plane": {"type": "construction", "feature": 7}});
+    let definitions = [
+        json!({"type": "construction_axis", "def": {"type": "through_face", "face": axis}}),
+        json!({"type": "construction_axis", "def": {"type": "normal_to_face", "face": plane, "point": point}}),
+        json!({"type": "construction_axis", "def": {"type": "two_planes", "a": plane, "b": plane}}),
+        json!({"type": "construction_axis", "def": {"type": "two_points", "a": point, "b": point}}),
+        json!({"type": "construction_axis", "def": {"type": "edge", "edge": axis}}),
+        json!({"type": "construction_point", "def": {"type": "at", "point": point}}),
+        json!({"type": "construction_point", "def": {"type": "two_edges", "a": axis, "b": axis}}),
+        json!({"type": "construction_point", "def": {"type": "three_planes", "a": plane, "b": plane, "c": plane}}),
+        json!({"type": "construction_point", "def": {"type": "center", "of": axis}}),
+        json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": axis, "plane": plane}}),
+        json!({"type": "construction_point", "def": {"type": "along_path", "path": axis, "t": "0.5"}}),
+    ];
+    let planes = [
+        json!({"type": "midplane", "a": plane, "b": plane}),
+        json!({"type": "two_edges", "a": axis, "b": axis}),
+        json!({"type": "axis_point", "axis": axis, "point": point}),
+        json!({"type": "three_points", "a": point, "b": point, "c": point}),
+        json!({"type": "tangent", "face": plane, "at": [0, 0, 0]}),
+        json!({"type": "along_path", "path": axis, "t": "0.5"}),
+        json!({"type": "perpendicular", "plane": plane, "line": axis}),
+    ];
+    let wrapped = planes.into_iter().map(|plane| {
+        json!({"type": "construction_plane", "plane": {"type": "flipped", "base": {
+            "type": "offset", "distance": "10", "base": {"type": "at_angle", "angle": "20 deg",
+            "axis_origin": [0, 0, 0], "axis_dir": [1, 0, 0], "base": plane}}}})
+    });
+    let names = BTreeMap::from([("Old".into(), "New".into()), ("New".into(), "Wrong".into())]);
+    for definition in definitions.into_iter().chain(wrapped) {
+        let mut kind: FeatureKind = serde_json::from_value(definition.clone()).unwrap();
+        let expected_count = definition.to_string().matches("\"Old\"").count();
+        let mut seen = Vec::new();
+        kind.walk_refs(&mut |r| {
+            if let Ref::FeatureName(name) = r {
+                seen.push(name.to_string());
+            }
+        });
+        assert_eq!(seen, vec!["Old"; expected_count], "{definition}");
+        kind.remap_refs(&BTreeMap::new(), &names);
+        let expected: serde_json::Value = serde_json::from_str(&definition.to_string().replace("\"Old\"", "\"New\"")).unwrap();
+        assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::to_value(serde_json::from_value::<FeatureKind>(expected).unwrap()).unwrap());
+    }
+}
+
+#[test]
+fn construction_reference_walk_keeps_its_depth_limit_across_geometry() {
+    use crate::construct::GeoRef;
+    use crate::walk::{Ref, Walk};
+
+    let mut plane = crate::PlaneRef::Construction { feature: crate::FeatureId(7) };
+    for _ in 0..80 {
+        plane = crate::PlaneRef::Perpendicular { plane: Box::new(GeoRef::Plane { plane }), line: Box::new(GeoRef::Axis { name: "Side".into() }) };
+    }
+    let mut seen = Vec::new();
+    plane.walk_refs(&mut |r| {
+        if let Ref::FeatureName(name) = r {
+            seen.push(name.to_string());
+        }
+    });
+    assert!(!seen.is_empty() && seen.len() < 64);
+    assert!(seen.iter().all(|name| name == "Side"));
+    let mut changed = 0;
+    plane.walk_refs_mut(&mut |r| {
+        if let Ref::FeatureName(name) = r {
+            assert_eq!(name.as_ref(), "Side");
+            *name = "Renamed".into();
+            changed += 1;
+        }
+    });
+    assert_eq!(changed, seen.len());
 }
 
 #[test]

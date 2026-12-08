@@ -4,6 +4,7 @@
 //! `{"pending": "why"}` step (its test is ignored with that reason). Adding a scenario is adding
 //! its file.
 
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_ui_egui::scenario::Harness;
 
 fn run(name: &str) {
@@ -44,9 +45,10 @@ fn angle_dimension_both_interactive_workflows() {
             {"call":"ui.view","params":{"view":"top"}}
         ]))
         .unwrap();
+        // Pick the lines away from MID snaps so this remains an angular workflow.
         let picks = json!([
-            {"click":{"sketch":[20,0]}},
-            {"click":{"sketch":[15,15]},"shift":true}
+            {"click":{"sketch":[10,0]}},
+            {"click":{"sketch":[10,10]},"shift":true}
         ]);
         if preselect {
             h.run(&picks).unwrap();
@@ -102,7 +104,7 @@ fn dragging_a_conic_after_the_tool_sets_rho_and_its_apex_stays_separately_dragga
         .expect("the three clicks created a conic");
     assert!((rho - 0.5).abs() < 1e-6, "default rho {rho}");
     let apex_before = sk.point(apex_idx).expect("apex point resolves");
-    assert!(apex_before.dist(solidcraft_engine::geom::Vec2::new(20.0, 20.0)) < 1e-6);
+    assert!(apex_before.dist(solidcore_record::Vec2::new(20.0, 20.0)) < 1e-6);
 
     // Grabbed on the curve itself, at its default-rho midpoint (20, 10): the chord's midpoint
     // is (20, 0), the apex (20, 20), so (20, 14) is 0.7 of the way from one to the other.
@@ -153,7 +155,7 @@ fn home_tab_and_file_recent_open_designs() {
         {"click":{"handle":"tab:home"}},
         {"click":{"handle":"home:recent:0"}},
         {"until":{"file_busy":false}},
-        {"expect":{"home":false,"bodies":1,"documents":2}},
+        {"expect":{"home":false,"bodies":1,"documents":1}},
         {"click":{"handle":"appbar:folder"}},
         {"widget":"Open Recent"}
     ]))
@@ -161,7 +163,7 @@ fn home_tab_and_file_recent_open_designs() {
     h.run(&json!([
         {"widget":path},
         {"until":{"file_busy":false}},
-        {"expect":{"home":false,"bodies":1,"documents":3}}
+        {"expect":{"home":false,"bodies":1,"documents":1}}
     ]))
     .unwrap();
 }
@@ -180,6 +182,9 @@ fn sketch_toolbar_imports_use_file_picker() {
         {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
         {"choose_file":path},
         {"start":"sketch.insert_svg"},
+        // The picked drawing is placed first (#2605): OK adds it.
+        {"expect":{"dialog":"InsertDrawing","sketch_curves":{"own":0}}},
+        {"key":"Enter"},
         {"expect":{"errors":0,"sketch_curves":{"own":4}}}
     ]))
     .unwrap();
@@ -190,20 +195,18 @@ fn narrow_toolbar_reaches_collapsed_commands() {
     use serde_json::json;
     let mut h = Harness::new();
     h.run(&json!([
-        // Too narrow for every button: the last panels collapse into their drop-down.
+        // At 640 wide the ribbon still needs no » menu: Construct's three buttons (Plane, Axis
+        // and Point) fold into the panel's own button.
         {"call":"ui.resize","params":{"width":640,"height":800}},
-        {"expect":{"shown_handles":["collapsed:SOLID:CONSTRUCT"],"hidden_handles":["button:construct.plane.offset"]}},
-        {"click":{"handle":"collapsed:SOLID:CONSTRUCT"}},
-        {"expect":{"shown_handles":["dropdown:construct.plane.offset"]}},
-        {"key":"Escape"},
-        // Narrower: they go into the » menu.
-        {"call":"ui.resize","params":{"width":480,"height":800}},
-        {"expect":{"shown_handles":["toolbar:overflow"],"hidden_handles":["collapsed:SOLID:CONSTRUCT"]}},
+        {"expect":{"shown_handles":["collapsed:MODEL:CONSTRUCT"],"hidden_handles":["toolbar:overflow","button:construct.plane"]}},
+        // Too narrow for every button: the panels go into the » menu.
+        {"call":"ui.resize","params":{"width":440,"height":800}},
+        {"expect":{"shown_handles":["toolbar:overflow"],"hidden_handles":["button:construct.plane","collapsed:MODEL:CONSTRUCT"]}},
         {"click":{"handle":"toolbar:overflow"}},
         {"widget":"CONSTRUCT"},
-        {"expect":{"shown_handles":["toolbar:construct.plane.offset"]}},
-        {"click":{"handle":"toolbar:construct.plane.offset"}},
-        {"expect":{"dialog":"OffsetPlane"}}
+        {"expect":{"shown_handles":["toolbar:construct.plane"]}},
+        {"click":{"handle":"toolbar:construct.plane"}},
+        {"expect":{"dialog":"ConstructAuto"}}
     ]))
     .unwrap();
 }

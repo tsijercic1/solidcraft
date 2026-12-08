@@ -7,7 +7,8 @@
 //! sloped move a column takes the tool's height at the nearest point of the move.
 
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::{Vec2, Vec3};
+use solidcore_record::{Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 
 use crate::path::Toolpath;
 use crate::tool::{Tool, ToolKind};

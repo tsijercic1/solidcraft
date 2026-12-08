@@ -1,1330 +1,369 @@
-//! GPU viewport: shaded triangles and screen-space wide lines with a depth buffer, drawn in an
-//! `egui_wgpu` paint callback. Geometry is uploaded when the scene changes; each frame only the
-//! camera uniform changes. Where the device runs compute shaders, opaque bodies are drawn
-//! straight from their display plans: the plan is evaluated on the GPU into the vertex buffer
-//! the pass draws (see [`PlannedBody`]), with nothing built or read back on the CPU.
+//! The GPU viewport in egui: the viewport's pipelines ([`solidcraft_viewport_gpu::view`]) drawn in an
+//! `egui_wgpu` paint callback. Everything that draws lives in the GPU crate, so headless pictures
+//! (`solidcraft-cli snapshot`, MCP screenshots, `ui.render`) use the same pipelines; this is the
+//! glue that hands them egui's device and render pass.
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::sync::{Arc, Mutex};
 
 use egui_wgpu::wgpu;
-use egui_wgpu::wgpu::util::DeviceExt;
+pub use solidcraft_viewport_gpu::view::{
+    AccessMap, BlockBuilder, BlockBytes, BlockTris, DrawStats, DrawStatsHandle, Frame, GpuImage, GpuScene, GpuTarget, INSTANCE_SIZE, InstanceLook,
+    InstancedMesh, LINE_SIZE, LOD_PX, MAX_PALETTE, Material, MovingLayer, PBR_SIZE, Palette, PaletteIndex, PlannedBody, Renderer, SHARED_SIZE,
+    SceneBlock, SceneSlot, SharedTris, TRI_SIZE, TriClass, UploadError, extend_runs, level_for, lifted_width, placement_scale, runs_within,
+    supersampled_size,
+};
 
-/// Triangle vertex: position (3 × f32), normal (3 × f32), sRGB colour (4 × u8).
-pub const TRI_SIZE: usize = 28;
-#[path = "pbr_gpu.rs"]
-mod pbr;
-pub const PBR_SIZE: usize = pbr::VERTEX_SIZE;
-/// Line instance: a, b (3 × f32 each), colour (4 × u8), width in pixels (f32).
-pub const LINE_SIZE: usize = 32;
-/// The shader's `U`: the view-projection matrix, 9 `vec4`s, the 8 analysis colours and their
-/// flags (`uniform_bytes`).
-const UNIFORM_SIZE: u64 = 352;
-
-/// A body drawn from its display plan, evaluated on the GPU: the plan, and a colour per face
-/// (the plan's face numbering; faces past the end take the last colour).
-#[derive(Clone)]
-pub struct PlannedBody {
-    pub plan: Arc<solidcraft_engine::geom::tess::TessPlan>,
-    pub face_colors: Vec<[u8; 4]>,
+/// The part of a picture (as texture coordinates) that `rect` shows in a window `window`: the
+/// picture covers the window from its centre, so a narrower window keeps the middle of it, and
+/// panels and the view's own size don't move it.
+fn background_uv(image: egui::Vec2, rect: egui::Rect, window: egui::Rect) -> egui::Rect {
+    let scale = (window.width() / image.x).max(window.height() / image.y).max(f32::EPSILON);
+    let uv = |p: egui::Pos2| ((p - window.center()) / scale + image / 2.0) / image;
+    egui::Rect::from_min_max(uv(rect.min).to_pos2(), uv(rect.max).to_pos2())
 }
 
-/// CPU-side geometry waiting to be uploaded. The model scene changes with the design; the
-/// highlight scene (hover, selection, the origin widget) changes often and is small.
-#[derive(Default, Clone)]
-pub struct GpuScene {
-    /// Opaque triangles. A zero normal draws the colour flat (unlit).
-    pub tris: Vec<u8>,
-    /// Opaque product PBR vertices; linear base color and explicit optical parameters.
-    pub pbr: Vec<u8>,
-    /// Translucent triangles (alpha from the colour), drawn after the opaque ones without
-    /// writing depth.
-    pub trans: Vec<u8>,
-    /// See-through bodies and faces (appearance opacity below 1), closed and outward-wound:
-    /// their far sides are drawn first, then their near sides, so they read like glass.
-    pub glass: Vec<u8>,
-    /// Depth-tested lines.
-    pub lines: Vec<u8>,
-    /// Lines drawn only where the model hides them (hidden edges).
-    pub hidden: Vec<u8>,
-    /// Lines drawn over everything (active sketch, highlights).
-    pub overlay: Vec<u8>,
-    /// Translucent triangles pushed slightly back in depth, so they only show where nothing
-    /// coincides with them (removed material in a preview).
-    pub ghost: Vec<u8>,
-    /// Translucent triangles drawn through everything (a cut's tool body).
-    pub xray: Vec<u8>,
-    /// Lines drawn first, under everything (the ground grid: the model hides it, it never
-    /// hides the model).
-    pub under: Vec<u8>,
-    /// Origin and construction planes (translucent, like `trans`) and their axes (lines, like
-    /// `lines`): reference geometry, never cut away by a section (#1229).
-    pub guide_trans: Vec<u8>,
-    pub guide_lines: Vec<u8>,
-    /// Opaque bodies drawn from their plans on the GPU, like `tris`.
-    pub planned: Vec<PlannedBody>,
-    /// The model's bodies, a few at a time, drawn before the loose geometry above (`tris`,
-    /// `trans`, `lines` and `hidden` of each block, in order, then the scene's own). A block
-    /// that comes back unchanged keeps its buffers: a design changing one body at a time (an
-    /// agent adding bodies over MCP) uploads only the blocks that changed, not the whole model.
-    pub blocks: Vec<SceneBlock>,
+/// A picture's pixels, at most `limit` on a side (what the GPU takes).
+fn decode_background(bytes: &[u8], limit: u32) -> Result<egui::ColorImage, String> {
+    let mut image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    if image.width().max(image.height()) > limit {
+        image = image.resize(limit, limit, image::imageops::FilterType::Triangle);
+    }
+    let rgba = image.into_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+
+#[derive(Clone)]
+struct BackgroundPicture {
+    path: String,
+    decoded: std::sync::Arc<std::sync::Mutex<Option<Result<egui::ColorImage, String>>>>,
+    texture: Option<egui::TextureHandle>,
+}
+
+/// The background picture over the view's background (the Background picture preference), read
+/// off the window thread. Until it is ready, and if it can't be read, the view's background stays.
+pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui::Painter, rect: egui::Rect) {
+    let path = &app.preferences.background_image;
+    if path.is_empty() {
+        return;
+    }
+    let ctx = painter.ctx().clone();
+    let id = egui::Id::unique("sc_background_picture");
+    let mut picture = ctx.data(|d| d.get_temp::<BackgroundPicture>(id)).filter(|p| p.path == *path).unwrap_or_else(|| {
+        let picture = BackgroundPicture { path: path.clone(), decoded: Default::default(), texture: None };
+        let (path, slot, repaint) = (path.clone(), picture.decoded.clone(), ctx.clone());
+        let limit = ctx.input(|i| i.max_texture_side) as u32;
+        std::thread::spawn(move || {
+            let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| decode_background(&bytes, limit));
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+            repaint.request_repaint();
+        });
+        picture
+    });
+    let done = picture.decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    match done {
+        Some(Ok(image)) => {
+            let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+            picture.texture = Some(ctx.load_texture("background-picture", image, options));
+        }
+        Some(Err(error)) => app.set_status(format!("{}: {error}", solidcraft_ui_text::tr("prefs.background_unreadable")), true),
+        None => {}
+    }
+    if let Some(texture) = &picture.texture {
+        painter.image(texture.id(), rect, background_uv(texture.size_vec2(), rect, ctx.content_rect()), egui::Color32::WHITE);
+    }
+    ctx.data_mut(|d| d.insert_temp(id, picture));
+}
+
+/// Draw bodies from their plans on the GPU from the frame the evaluation shader has compiled
+/// ([`solidcraft_viewport_egui::install`]); until then, and where it never does, they are built on the CPU.
+pub(crate) fn tick_tessellation(app: &mut crate::SolveApp) {
+    if app.viewport.tess_ready.as_ref().is_some_and(|ready| ready.get().is_some()) {
+        app.viewport.tess_ready = None;
+        if let Some(gpu) = app.viewport.gpu.as_mut() {
+            gpu.tess = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            solidcraft_engine::note!("SolidCraft graphics: GPU tessellation ready; bodies are evaluated on the GPU from now on");
+        }
+    }
+}
+
+/// SolidCraft's report of a GPU error no error scope caught
+/// ([`solidcraft_viewport_egui::log_uncaptured_errors`] logs it too): a line on stderr, which a
+/// terminal or crash report shows beside the app's own lines.
+pub(crate) fn report_gpu_error(e: &wgpu::Error) {
+    #[cfg(not(target_arch = "wasm32"))]
+    solidcraft_engine::note!("SolidCraft graphics: {e}");
+    #[cfg(target_arch = "wasm32")]
+    let _ = e;
+}
+
+/// The viewport scene's sample count, for the desktop and the web app alike. Only the offscreen
+/// scene is multisampled; the window's own pass is 1x.
+/// - `chosen` is the Anti-aliasing preference.
+/// - `supported` lists the counts the device draws the scene's colour and depth formats with;
+///   empty means unknown, and `chosen` is taken.
+///
+/// The backend's policy comes first: OpenGL and WebGL draw 1x (`effective_msaa_samples`). A
+/// count the device can't draw falls back to the largest supported count up to the default (4x),
+/// not to 1x, so an 8x chosen on another device still antialiases here.
+pub fn scene_samples(backend: wgpu::Backend, chosen: u32, supported: &[u32]) -> u32 {
+    let requested = egui_wgpu::effective_msaa_samples(backend, chosen.max(1));
+    if requested <= 1 || supported.is_empty() || supported.contains(&requested) {
+        requested
+    } else {
+        supported.iter().copied().filter(|&n| n <= crate::prefs::Prefs::default().msaa).max().unwrap_or(1)
+    }
+}
+
+/// The anti-aliasing choices Graphics offers: the counts in `supported` (as for [`scene_samples`])
+/// that the backend draws as such. A choice the backend would draw at 1x (OpenGL and WebGL) then
+/// shows as unavailable, instead of being offered and doing nothing.
+pub fn scene_sample_choices(backend: wgpu::Backend, supported: Vec<u32>) -> Vec<u32> {
+    supported.into_iter().filter(|&n| egui_wgpu::effective_msaa_samples(backend, n) == n).collect()
+}
+
+/// Draw this process's headless pictures (`ui.render`, the agent's view image, thumbnails of
+/// designs and saves) on the app's own device, with the viewport's pipelines (native only: a
+/// browser cannot wait for the GPU to hand a picture back); where the device cannot, the CPU
+/// rasterizer draws them.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_picture_renderer(rs: &egui_wgpu::RenderState) {
+    match solidcraft_viewport_gpu::capture::Capturer::new(&rs.adapter, rs.device.clone(), rs.queue.clone()) {
+        Ok(capturer) => install_capturer(capturer.watching(rs.device_lost.flag())),
+        Err(e) => {
+            log::warn!("pictures of the model are drawn by the CPU rasterizer: the GPU cannot draw them: {e}");
+            install_cpu_picture_renderer();
+        }
+    }
+}
+
+/// Draw this process's headless pictures with `capturer`; once its device is lost (the graphics
+/// driver was reset, #4172) the CPU rasterizer draws them, so saving still writes a thumbnail.
+#[cfg(not(target_arch = "wasm32"))]
+fn install_capturer(capturer: solidcraft_viewport_gpu::capture::Capturer) {
+    let capturer = std::sync::Arc::new(capturer);
+    solidcraft_engine::capture::install(std::sync::Arc::new(move |scene, cam, w, h| picture(&capturer, scene, cam, w, h)));
+}
+
+/// `scene` drawn by `capturer`, or by the CPU rasterizer once its device is lost.
+#[cfg(not(target_arch = "wasm32"))]
+fn picture(
+    capturer: &solidcraft_viewport_gpu::capture::Capturer,
+    scene: &solidcraft_viewport::Scene,
+    cam: &solidcraft_viewport::Camera,
+    w: u32,
+    h: u32,
+) -> Result<solidcraft_engine::capture::Picture, String> {
+    match capturer.rgba(scene, cam, w, h) {
+        Ok(rgba) => Ok(solidcraft_engine::capture::Picture { rgba, renderer: capturer.renderer() }),
+        Err(solidcraft_viewport_gpu::GpuError::DeviceLost) => Ok(cpu_picture(scene, cam, w, h)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The last tier: draw this process's headless pictures with the CPU rasterizer, and every
+/// picture says so. The app uses it when its device cannot draw pictures; the web app always
+/// does, since a browser cannot wait for the GPU to hand a picture back.
+pub fn install_cpu_picture_renderer() {
+    solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| Ok(cpu_picture(scene, cam, w, h))));
+}
+
+fn cpu_picture(scene: &solidcraft_viewport::Scene, cam: &solidcraft_viewport::Camera, w: u32, h: u32) -> solidcraft_engine::capture::Picture {
+    let canvas = solidcraft_viewport::render(scene, cam, w as usize, h as usize);
+    solidcraft_engine::capture::Picture { rgba: canvas.rgba, renderer: "cpu" }
 }
 
 #[cfg(test)]
-impl GpuScene {
-    /// The blocks' geometry moved into the scene's own lists, in drawing order (for tests that
-    /// count what the scene holds).
-    pub fn merged(mut self) -> GpuScene {
-        let mut out = GpuScene { glass: std::mem::take(&mut self.glass), ..Default::default() };
-        for block in std::mem::take(&mut self.blocks) {
-            out.tris.extend_from_slice(&block.bytes.tris);
-            out.trans.extend_from_slice(&block.bytes.trans);
-            out.lines.extend_from_slice(&block.bytes.lines);
-            out.hidden.extend_from_slice(&block.bytes.hidden);
-        }
-        out.tris.append(&mut self.tris);
-        out.trans.append(&mut self.trans);
-        out.lines.append(&mut self.lines);
-        out.hidden.append(&mut self.hidden);
-        GpuScene { tris: out.tris, trans: out.trans, glass: out.glass, lines: out.lines, hidden: out.hidden, ..self }
+mod test_support {
+    /// Paint real egui textures and callbacks into a readable window target.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) struct EguiFixture {
+        device: super::wgpu::Device,
+        queue: super::wgpu::Queue,
+        renderer: std::sync::Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
+        output: super::wgpu::Texture,
+        size: [u32; 2],
+        pub(crate) product_highlight_callbacks: usize,
+        pub(crate) viewport_callbacks: usize,
     }
-}
 
-/// A run of the model's bodies in the scene: their triangles and edges, and a key that names
-/// exactly this content (the viewport keeps the bytes while the key comes back).
-#[derive(Clone)]
-pub struct SceneBlock {
-    pub key: u64,
-    pub bytes: Arc<BlockBytes>,
-}
-
-/// A block's geometry, laid out as in [`GpuScene`].
-#[derive(Default)]
-pub struct BlockBytes {
-    pub tris: Vec<u8>,
-    pub trans: Vec<u8>,
-    pub glass: Vec<u8>,
-    pub lines: Vec<u8>,
-    pub hidden: Vec<u8>,
-}
-
-impl GpuScene {
-    pub fn pbr_tri(&mut self, p: [f32; 3], n: [f32; 3], surface: solidcraft_engine::render::surface::OpaqueSurface) {
-        let base = surface.base_color().to_f32();
-        let parameters = [surface.metallic() as f32, surface.roughness() as f32, surface.dielectric_ior() as f32];
-        for value in p.into_iter().chain(n).chain(base).chain(parameters) {
-            self.pbr.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    pub fn tri(&mut self, p: [f32; 3], n: [f32; 3], c: [u8; 4]) {
-        for v in p.iter().chain(&n) {
-            self.tris.extend_from_slice(&v.to_le_bytes());
-        }
-        self.tris.extend_from_slice(&c);
-    }
-    pub fn trans_tri(&mut self, p: [f32; 3], n: [f32; 3], c: [u8; 4]) {
-        for v in p.iter().chain(&n) {
-            self.trans.extend_from_slice(&v.to_le_bytes());
-        }
-        self.trans.extend_from_slice(&c);
-    }
-    /// A line shown only where the model hides it.
-    pub fn hidden_line(&mut self, a: [f32; 3], b: [f32; 3], c: [u8; 4], width: f32) {
-        for v in a.iter().chain(&b) {
-            self.hidden.extend_from_slice(&v.to_le_bytes());
-        }
-        self.hidden.extend_from_slice(&c);
-        self.hidden.extend_from_slice(&width.to_le_bytes());
-    }
-    pub fn glass_tri(&mut self, p: [f32; 3], n: [f32; 3], c: [u8; 4]) {
-        for v in p.iter().chain(&n) {
-            self.glass.extend_from_slice(&v.to_le_bytes());
-        }
-        self.glass.extend_from_slice(&c);
-    }
-    pub fn ghost_tri(&mut self, p: [f32; 3], n: [f32; 3], c: [u8; 4]) {
-        for v in p.iter().chain(&n) {
-            self.ghost.extend_from_slice(&v.to_le_bytes());
-        }
-        self.ghost.extend_from_slice(&c);
-    }
-    pub fn xray_tri(&mut self, p: [f32; 3], n: [f32; 3], c: [u8; 4]) {
-        for v in p.iter().chain(&n) {
-            self.xray.extend_from_slice(&v.to_le_bytes());
-        }
-        self.xray.extend_from_slice(&c);
-    }
-    /// A line under everything (see [`GpuScene::under`]).
-    pub fn under_line(&mut self, a: [f32; 3], b: [f32; 3], c: [u8; 4], width: f32) {
-        for v in a.iter().chain(&b) {
-            self.under.extend_from_slice(&v.to_le_bytes());
-        }
-        self.under.extend_from_slice(&c);
-        self.under.extend_from_slice(&width.to_le_bytes());
-    }
-    /// A translucent triangle of a plane a section does not cut (see [`GpuScene::guide_trans`]).
-    pub fn guide_tri(&mut self, p: [f32; 3], c: [u8; 4]) {
-        for v in p.iter().chain(&[0.0; 3]) {
-            self.guide_trans.extend_from_slice(&v.to_le_bytes());
-        }
-        self.guide_trans.extend_from_slice(&c);
-    }
-    /// A depth-tested line a section does not cut (see [`GpuScene::guide_lines`]).
-    pub fn guide_line(&mut self, a: [f32; 3], b: [f32; 3], c: [u8; 4], width: f32) {
-        for v in a.iter().chain(&b) {
-            self.guide_lines.extend_from_slice(&v.to_le_bytes());
-        }
-        self.guide_lines.extend_from_slice(&c);
-        self.guide_lines.extend_from_slice(&width.to_le_bytes());
-    }
-    pub fn line(&mut self, a: [f32; 3], b: [f32; 3], c: [u8; 4], width: f32, on_top: bool) {
-        let out = if on_top { &mut self.overlay } else { &mut self.lines };
-        for v in a.iter().chain(&b) {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.extend_from_slice(&c);
-        out.extend_from_slice(&width.to_le_bytes());
-    }
-}
-
-pub type SceneSlot = Arc<Mutex<Option<GpuScene>>>;
-
-/// A reference image (canvas or decal): a textured quad, depth-tested against the model.
-#[derive(Clone)]
-pub struct GpuImage {
-    pub id: u64,
-    /// Changes when the pixels change (the texture is re-uploaded).
-    pub version: u64,
-    pub size: [u32; 2],
-    /// Straight RGBA8, `size[0] * size[1] * 4` bytes.
-    pub rgba: Arc<Vec<u8>>,
-    /// Bottom-left, bottom-right, top-right, top-left of the image.
-    pub corners: [[f32; 3]; 4],
-    pub opacity: f32,
-}
-
-/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
-const IMG_SIZE: usize = 24;
-
-/// Per-frame parameters.
-pub struct ViewportCallback {
-    /// Product preview uses its own batches, retaining the Design viewport's uploads.
-    pub product: bool,
-    pub key: u64,
-    pub slot: SceneSlot,
-    pub sketch_key: u64,
-    pub sketch_slot: SceneSlot,
-    /// The highlight scene and its key.
-    pub hl_key: u64,
-    pub hl_slot: SceneSlot,
-    /// The live preview scene and its key.
-    pub pv_key: u64,
-    pub pv_slot: SceneSlot,
-    /// Column-major view-projection.
-    pub view_proj: [[f32; 4]; 4],
-    /// Direction toward the eye (for lighting).
-    pub back: [f32; 3],
-    /// Viewport size in physical pixels.
-    pub size_px: [f32; 2],
-    /// Section cut: (normal, d); fragments with normal·p > d are hidden. A zero normal: none.
-    pub clip: [f32; 4],
-    /// Colour of the inside of cut bodies (straight sRGBA, 0..1).
-    pub cap: [f32; 4],
-    /// Canvases and decals.
-    pub images: Vec<GpuImage>,
-    /// Surface analysis: (mode: 0 none, 1 zebra, 2 draft, 3 curvature, 4 environment,
-    /// 5 accessibility; parameter; scale; size) and the pull / access direction.
-    pub analysis: [f32; 8],
-    /// The analysis colours and the stripe flag ([`analysis_colors`]).
-    pub analysis_colors: [f32; 36],
-    /// Accessibility: the depth map seen from the access direction.
-    pub access: Option<AccessMap>,
-    /// Draw silhouette outlines around the model (visual styles with edges).
-    pub outline: bool,
-    /// Eye position and 1 for a perspective camera (0: orthographic), for the section cap's depth
-    /// and the depth bias.
-    pub eye: [f32; 4],
-    /// Supersampling (#1288): draw the frame this many times the viewport's pixels in each
-    /// direction and filter it down (1: off).
-    pub ssaa: f32,
-}
-
-/// Heights of the model seen from a direction (an orthographic depth map): a point is reachable
-/// from that direction when nothing lies above it.
-#[derive(Clone)]
-pub struct AccessMap {
-    pub version: u64,
-    pub size: u32,
-    /// Row-major heights along the direction (−∞ where nothing is).
-    pub depth: Arc<Vec<f32>>,
-    /// Map axes: pixel = (p·u + u.w, p·v + v.w) × scale.
-    pub u: [f32; 4],
-    pub v: [f32; 4],
-    pub scale: f32,
-}
-
-/// Vertices (or line instances) on the GPU, in as many buffers as the device's buffer size
-/// limit needs: a large import's triangles can exceed one buffer (#883).
-struct Batch {
-    /// Each buffer and its vertex (instance) count.
-    parts: Vec<(wgpu::Buffer, u32)>,
-    /// Bytes per buffer (all but the last are full).
-    chunk: usize,
-}
-
-/// A chunk of planned bodies on the GPU: their evaluated mesh and a colour per vertex.
-struct PlannedDraw {
-    mesh: Arc<solidcraft_gpu::GpuMesh>,
-    colors: wgpu::Buffer,
-}
-
-/// A scene block on the GPU, with the bytes it was uploaded from.
-struct BlockGpu {
-    bytes: Arc<BlockBytes>,
-    tris: Option<Batch>,
-    trans: Option<Batch>,
-    lines: Option<Batch>,
-    hidden: Option<Batch>,
-}
-
-/// The blocks' buffers, then the scene's own, as one batch (the blocks' buffers are shared,
-/// not copied).
-fn joined<'a>(blocks: impl Iterator<Item = &'a Option<Batch>>, own: Option<Batch>) -> Option<Batch> {
-    let mut parts: Vec<(wgpu::Buffer, u32)> = blocks.flatten().flat_map(|b| b.parts.iter().cloned()).collect();
-    let chunk = own.as_ref().map(|b| b.chunk).unwrap_or(0);
-    parts.extend(own.into_iter().flat_map(|b| b.parts));
-    (!parts.is_empty()).then_some(Batch { parts, chunk })
-}
-
-/// Planned bodies end a GPU chunk one time in this many (by their plan's address), and a chunk
-/// holds at most [`MAX_CHUNK_BODIES`]: a scene of a thousand bodies takes a few dozen dispatches
-/// once, and a changed body re-evaluates a few dozen bodies, not all of them.
-const CHUNK_SPLIT: u64 = 32;
-const MAX_CHUNK_BODIES: usize = 128;
-
-#[derive(Default)]
-struct Batches {
-    /// The scene blocks on the GPU, by key.
-    blocks: std::collections::HashMap<u64, BlockGpu>,
-    key: Option<u64>,
-    tris: Option<Batch>,
-    pbr: Option<Batch>,
-    trans: Option<Batch>,
-    glass: Option<Batch>,
-    /// The glass triangles as built, and the view direction they were last sorted for.
-    glass_cpu: Vec<u8>,
-    glass_sorted_for: Option<[f32; 3]>,
-    lines: Option<Batch>,
-    hidden: Option<Batch>,
-    overlays: Option<Batch>,
-    ghost: Option<Batch>,
-    xray: Option<Batch>,
-    under: Option<Batch>,
-    guide_trans: Option<Batch>,
-    guide_lines: Option<Batch>,
-    planned: Vec<PlannedDraw>,
-    /// Evaluated chunks by their plans' addresses, holding the plans so the addresses stay
-    /// theirs: a chunk whose plans are unchanged is not evaluated again when the scene is rebuilt.
-    resident: std::collections::HashMap<Vec<usize>, (Vec<Arc<solidcraft_engine::geom::tess::TessPlan>>, Arc<solidcraft_gpu::GpuMesh>)>,
-}
-
-impl Batches {
-    /// Upload a new scene. Planned bodies not yet on the GPU are evaluated there: their
-    /// dispatches go into `encoder`, ahead of this frame's render pass.
-    fn take(&mut self, device: &wgpu::Device, key: u64, slot: &SceneSlot, tess: Option<(&solidcraft_gpu::TessGpu, &mut wgpu::CommandEncoder)>) {
-        if self.key == Some(key) {
-            return;
-        }
-        if let Some(sc) = slot.lock().ok().and_then(|mut s| s.take()) {
-            self.planned = match tess {
-                Some((tess, encoder)) => self.planned(device, tess, encoder, &sc.planned),
-                None => Vec::new(),
+    #[cfg(not(target_arch = "wasm32"))]
+    impl EguiFixture {
+        pub(crate) fn new(app: &mut crate::SolveApp, size: [u32; 2]) -> Option<Self> {
+            use super::*;
+            let Some((_, device, queue)) = offscreen_device() else {
+                assert!(std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none(), "GPU adapter required for egui fixture");
+                eprintln!("skipped egui fixture: no admitted adapter/device");
+                return None;
             };
-            let mut kept = std::mem::take(&mut self.blocks);
-            let mut blocks: Vec<&BlockGpu> = Vec::with_capacity(sc.blocks.len());
-            for block in &sc.blocks {
-                let gpu = match kept.remove(&block.key).filter(|g| Arc::ptr_eq(&g.bytes, &block.bytes)) {
-                    Some(g) => g,
-                    None => BlockGpu {
-                        bytes: block.bytes.clone(),
-                        tris: upload(device, "sc_tris", &block.bytes.tris, TRI_SIZE),
-                        trans: upload(device, "sc_trans", &block.bytes.trans, TRI_SIZE),
-                        lines: upload(device, "sc_lines", &block.bytes.lines, LINE_SIZE),
-                        hidden: upload(device, "sc_hidden", &block.bytes.hidden, LINE_SIZE),
-                    },
-                };
-                self.blocks.insert(block.key, gpu);
-            }
-            for block in &sc.blocks {
-                if let Some(g) = self.blocks.get(&block.key) {
-                    blocks.push(g);
-                }
-            }
-            self.tris = joined(blocks.iter().map(|b| &b.tris), upload(device, "sc_tris", &sc.tris, TRI_SIZE));
-            self.pbr = upload(device, "sc_pbr", &sc.pbr, PBR_SIZE);
-            self.trans = joined(blocks.iter().map(|b| &b.trans), upload(device, "sc_trans", &sc.trans, TRI_SIZE));
-            self.glass = upload_with(device, "sc_glass", &sc.glass, TRI_SIZE, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST);
-            self.glass_cpu = sc.glass;
-            self.glass_sorted_for = None;
-            self.lines = joined(blocks.iter().map(|b| &b.lines), upload(device, "sc_lines", &sc.lines, LINE_SIZE));
-            self.hidden = joined(blocks.iter().map(|b| &b.hidden), upload(device, "sc_hidden", &sc.hidden, LINE_SIZE));
-            self.overlays = upload(device, "sc_overlay", &sc.overlay, LINE_SIZE);
-            self.ghost = upload(device, "sc_ghost", &sc.ghost, TRI_SIZE);
-            self.xray = upload(device, "sc_xray", &sc.xray, TRI_SIZE);
-            self.under = upload(device, "sc_under", &sc.under, LINE_SIZE);
-            self.guide_trans = upload(device, "sc_guide_trans", &sc.guide_trans, TRI_SIZE);
-            self.guide_lines = upload(device, "sc_guide_lines", &sc.guide_lines, LINE_SIZE);
-            self.key = Some(key);
+            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&device, format, Default::default())));
+            let window = GpuTarget { format, depth: None, samples: 1, tess: false, oit: false };
+            let scene = GpuTarget { depth: Some(solidcraft_viewport_gpu::depth_format(&device, true)), ..window };
+            let view = Renderer::with_window_target(&device, scene, window, None);
+            let installed = view.target();
+            app.viewport.gpu = Some(installed);
+            app.viewport.draw_stats = Some(view.stats());
+            renderer.write().callback_resources.insert(view);
+            app.render_workspace.host = Some(
+                crate::render_workspace::host_executor(device.limits().max_texture_dimension_2d, installed.depth.is_some(), installed.samples.max(1))
+                    .unwrap(),
+            );
+            crate::render_workspace::sync_backend(app);
+            let output = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("full egui fixture"),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            Some(Self { device, queue, renderer, output, size, product_highlight_callbacks: 0, viewport_callbacks: 0 })
         }
-    }
 
-    /// The planned bodies on the GPU: in chunks of at most `MAX_BATCH` vertices (one for any
-    /// ordinary scene), each uploaded and evaluated in one dispatch and drawn in one call. A
-    /// chunk whose plans are unchanged is not evaluated again; colours are rebuilt each time.
-    fn planned(
-        &mut self,
-        device: &wgpu::Device,
-        tess: &solidcraft_gpu::TessGpu,
-        encoder: &mut wgpu::CommandEncoder,
-        bodies: &[PlannedBody],
-    ) -> Vec<PlannedDraw> {
-        // Chunks end where a body's own plan says (or when full), so a body whose plan changes
-        // (an edit, or a refinement as the view zooms in, #1320) re-evaluates only its own
-        // chunk, not the whole scene.
-        let mut chunks: Vec<Vec<&PlannedBody>> = Vec::new();
-        let mut filled = 0usize;
-        let mut open = false;
-        for b in bodies {
-            let n = b.plan.vertex_count();
-            match chunks.last_mut() {
-                Some(c) if open && filled + n <= solidcraft_gpu::MAX_BATCH => c.push(b),
-                _ => {
-                    chunks.push(vec![b]);
-                    filled = 0;
-                }
-            }
-            filled += n;
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hash::hash(&(Arc::as_ptr(&b.plan) as usize), &mut h);
-            open = !std::hash::Hasher::finish(&h).is_multiple_of(CHUNK_SPLIT) && chunks.last().is_some_and(|c| c.len() < MAX_CHUNK_BODIES);
-        }
-        let key = |c: &[&PlannedBody]| c.iter().map(|b| Arc::as_ptr(&b.plan) as usize).collect::<Vec<usize>>();
-        self.resident.retain(|k, _| chunks.iter().any(|c| key(c) == *k));
-        let mut out = Vec::with_capacity(chunks.len());
-        for chunk in &chunks {
-            let mesh = match self.resident.get(&key(chunk)) {
-                Some((_, m)) => m.clone(),
-                None => {
-                    let plans: Vec<&solidcraft_engine::geom::tess::TessPlan> = chunk.iter().map(|b| &*b.plan).collect();
-                    match tess.prepare_many(&plans) {
-                        Ok(m) => {
-                            tess.record(encoder, &m);
-                            let m = Arc::new(m);
-                            self.resident.insert(key(chunk), (chunk.iter().map(|b| b.plan.clone()).collect(), m.clone()));
-                            m
-                        }
-                        Err(e) => {
-                            log::warn!("bodies are not drawn on the GPU: {e}");
-                            continue;
-                        }
+        pub(crate) fn frame(&mut self, ctx: &egui::Context, events: Vec<egui::Event>, add: impl FnMut(&mut egui::Ui)) -> Vec<u8> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(self.size[0] as f32, self.size[1] as f32))),
+                time: Some(1.0),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, add);
+            self.product_highlight_callbacks = 0;
+            self.viewport_callbacks = 0;
+            for clipped in &out.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Callback(callback) = shape
+                        && let Some(callback) = callback.callback.downcast_ref::<egui_wgpu::Callback>()
+                    {
+                        self.product_highlight_callbacks +=
+                            usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>().is_some());
+                        self.viewport_callbacks += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some());
                     }
-                }
-            };
-            let mut bytes = Vec::with_capacity(mesh.vertex_face.len() * 4);
-            for (part, b) in mesh.parts.iter().zip(chunk) {
-                let last = b.face_colors.last().copied().unwrap_or([200, 200, 200, 255]);
-                let faces = mesh.vertex_face.get(part.vertices.start as usize..part.vertices.end as usize).unwrap_or_default();
-                bytes.extend(faces.iter().flat_map(|f| b.face_colors.get(*f as usize).copied().unwrap_or(last)));
+                });
             }
-            if let Some((colors, _)) = upload(device, "sc_planned_colors", &bytes, 4).and_then(|c| c.parts.into_iter().next()) {
-                out.push(PlannedDraw { mesh, colors });
+            paint_egui_output(ctx, &mut out, &self.renderer, &self.device, &self.queue, &self.output);
+            read_egui_pixels(&self.device, &self.queue, &self.output)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn paint_egui_output(
+        ctx: &egui::Context,
+        out: &mut egui::FullOutput,
+        renderer: &std::sync::Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
+        device: &super::wgpu::Device,
+        queue: &super::wgpu::Queue,
+        output: &super::wgpu::Texture,
+    ) -> usize {
+        use super::*;
+        let jobs = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [output.width(), output.height()], pixels_per_point: out.pixels_per_point };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut renderer = renderer.write();
+        for (id, deltas) in out.textures_delta.set.drain() {
+            for delta in deltas {
+                renderer.update_texture(device, queue, id, &delta);
             }
         }
-        out
+        if let Some(effect) = &renderer.frame_compositor {
+            effect.begin_viewport(egui::ViewportId::ROOT.0.value());
+        }
+        let extra = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+        let target = output.create_view(&Default::default());
+        let composed = renderer
+            .frame_compositor
+            .as_ref()
+            .is_some_and(|effect| effect.render(&renderer, &mut encoder, &target, &jobs, &screen, [0.0, 0.0, 0.0, 1.0]));
+        if !composed {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("fixture ordinary UI"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            renderer.render(&mut pass, &jobs, &screen);
+        }
+        queue.submit(extra.into_iter().chain([encoder.finish()]));
+        if let Some(effect) = &renderer.frame_compositor {
+            effect.submitted();
+        }
+        for id in out.textures_delta.free.drain() {
+            renderer.free_texture(&id);
+        }
+        drop(renderer);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        jobs.len()
     }
-}
 
-struct Resources {
-    tri: wgpu::RenderPipeline,
-    /// `tri` and `tri_cut` for planned bodies (positions and normals from the GPU evaluation,
-    /// colours per vertex, indexed).
-    tri_planned: wgpu::RenderPipeline,
-    tri_cut_planned: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
-    /// The tessellation compute pipeline, where the device runs compute shaders.
-    tess: Option<solidcraft_gpu::TessGpu>,
-    /// While a section is shown (when the depth buffer has a stencil): `tri` marking where the
-    /// cap shows, then the cap again at the section plane's depth, so it hides the inside.
-    tri_cut: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
-    /// Highlight triangles over the model (depth test ≤, no depth write).
-    tri_hl: wgpu::RenderPipeline,
-    pbr: wgpu::RenderPipeline,
-    trans: wgpu::RenderPipeline,
-    /// Glass: far sides (front faces culled), then near sides (back faces culled).
-    glass_far: wgpu::RenderPipeline,
-    glass_near: wgpu::RenderPipeline,
-    ghost: wgpu::RenderPipeline,
-    xray: wgpu::RenderPipeline,
-    line: wgpu::RenderPipeline,
-    /// Lines behind the model (depth test >).
-    line_hidden: wgpu::RenderPipeline,
-    overlay: wgpu::RenderPipeline,
-    /// Reference planes and axes: as `trans` and `line`, but not cut by a section.
-    guide_trans: wgpu::RenderPipeline,
-    guide_line: wgpu::RenderPipeline,
-    uniform: wgpu::Buffer,
-    bind: wgpu::BindGroup,
-    linear_out: bool,
-    model: Batches,
-    product: Batches,
-    empty: Batches,
-    sketch: Batches,
-    highlight: Batches,
-    preview: Batches,
-    image: wgpu::RenderPipeline,
-    image_bgl: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    /// Textures by image id: (version, bind group).
-    textures: std::collections::HashMap<u64, (u64, wgpu::BindGroup)>,
-    /// This frame's quads: (image id, vertices).
-    quads: Vec<(u64, Batch)>,
-    access_bgl: wgpu::BindGroupLayout,
-    /// The accessibility depth map (a 1 × 1 stand-in when there is none) and its version.
-    access_bind: wgpu::BindGroup,
-    access_version: u64,
-    /// The target the pipelines draw into (format, depth, samples): a supersampled frame is
-    /// drawn into textures of the same kind.
-    target: GpuTarget,
-    /// The device's largest 2D texture side (#869).
-    max_texture: u32,
-    /// Supersampling (#1288): the filter that draws the supersampled frame into the viewport.
-    ss_blit: wgpu::RenderPipeline,
-    ss_bgl: wgpu::BindGroupLayout,
-    /// The supersampled frame's textures, kept while its size stays.
-    ss: Option<Supersampled>,
-    /// This frame was drawn supersampled (in `prepare`): `paint` only filters it down.
-    ss_ready: bool,
-}
-
-/// A supersampled frame: the scene drawn at a multiple of the viewport's pixels.
-struct Supersampled {
-    size: [u32; 2],
-    /// Drawn into (multisampled with the viewport's MSAA).
-    color: wgpu::TextureView,
-    /// The resolved colour (when `color` is multisampled).
-    resolve: Option<wgpu::TextureView>,
-    depth: Option<wgpu::TextureView>,
-    /// The single-sampled colour, for the filter.
-    bind: wgpu::BindGroup,
-}
-
-/// Most memory (bytes) a supersampled frame's colour and depth may take.
-const SS_BUDGET: u64 = 384 << 20;
-
-/// The size (px) to draw a `size` viewport supersampled `factor` times in each direction:
-/// within the device's largest texture side (#869) and the memory budget (at `samples` per pixel,
-/// four bytes of colour and four of depth each). `None` when that leaves under 1.25×: the frame
-/// is drawn as usual.
-pub(crate) fn supersampled_size(size: [f32; 2], factor: f32, max_side: u32, samples: u32) -> Option<[u32; 2]> {
-    let [w, h] = size;
-    if !(w >= 1.0 && h >= 1.0 && factor.is_finite() && factor > 1.0) {
-        return None;
-    }
-    let side = max_side as f32;
-    let bytes_per_px = 8.0 * samples.max(1) as f32;
-    let by_memory = (SS_BUDGET as f32 / (w * h * bytes_per_px)).sqrt();
-    let f = factor.min(side / w).min(side / h).min(by_memory);
-    (f >= 1.25).then(|| [((w * f).floor() as u32).clamp(1, max_side), ((h * f).floor() as u32).clamp(1, max_side)])
-}
-
-/// The filter: each viewport pixel the mean of the supersampled pixels under it (four bilinear
-/// taps a quarter of its footprint from its centre: exactly the 2 × 2 box at 2×).
-const SS_SHADER: &str = r#"
-@group(0) @binding(0) var src: texture_2d<f32>;
-@group(0) @binding(1) var smp: sampler;
-struct O { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> O {
-    let x = f32((i << 1u) & 2u);
-    let y = f32(i & 2u);
-    var o: O;
-    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    o.uv = vec2<f32>(x, y);
-    return o;
-}
-@fragment
-fn fs(i: O) -> @location(0) vec4<f32> {
-    let d = vec2<f32>(dpdx(i.uv.x), dpdy(i.uv.y)) * 0.25;
-    let a = textureSampleLevel(src, smp, i.uv + vec2<f32>(-d.x, -d.y), 0.0);
-    let b = textureSampleLevel(src, smp, i.uv + vec2<f32>(d.x, -d.y), 0.0);
-    let c = textureSampleLevel(src, smp, i.uv + vec2<f32>(-d.x, d.y), 0.0);
-    let e = textureSampleLevel(src, smp, i.uv + vec2<f32>(d.x, d.y), 0.0);
-    return (a + b + c + e) * 0.25;
-}
-"#;
-
-fn access_texture(device: &wgpu::Device, queue: Option<&wgpu::Queue>, bgl: &wgpu::BindGroupLayout, size: u32, depth: &[f32]) -> wgpu::BindGroup {
-    let extent = wgpu::Extent3d { width: size.max(1), height: size.max(1), depth_or_array_layers: 1 };
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("sc_access"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    if let Some(q) = queue
-        && depth.len() == (size as usize) * (size as usize)
-    {
-        let bytes: Vec<u8> = depth.iter().flat_map(|x| x.to_le_bytes()).collect();
-        q.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * size), rows_per_image: Some(size) },
-            extent,
-        );
-    }
-    let view = tex.create_view(&Default::default());
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sc_access"),
-        layout: bgl,
-        entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) }],
-    })
-}
-
-const SHADER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/shaders/viewport.wgsl"));
-
-fn tri_layout() -> wgpu::VertexBufferLayout<'static> {
-    const A: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4];
-    wgpu::VertexBufferLayout { array_stride: TRI_SIZE as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &A }
-}
-
-/// A planned body's vertices as the GPU evaluation writes them: the position, then the normal
-/// at [`solidcraft_gpu::NORMAL_OFFSET`] (each padded to four floats).
-fn pbr_layout() -> wgpu::VertexBufferLayout<'static> {
-    const A: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3];
-    wgpu::VertexBufferLayout { array_stride: PBR_SIZE as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &A }
-}
-
-fn planned_layout() -> wgpu::VertexBufferLayout<'static> {
-    const A: [wgpu::VertexAttribute; 2] = [
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: solidcraft_gpu::NORMAL_OFFSET, shader_location: 1 },
-    ];
-    wgpu::VertexBufferLayout { array_stride: solidcraft_gpu::VERTEX_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &A }
-}
-
-/// A planned body's colours, one per vertex.
-fn color_layout() -> wgpu::VertexBufferLayout<'static> {
-    const A: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![2 => Unorm8x4];
-    wgpu::VertexBufferLayout { array_stride: 4, step_mode: wgpu::VertexStepMode::Vertex, attributes: &A }
-}
-
-fn line_layout() -> wgpu::VertexBufferLayout<'static> {
-    const A: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4, 3 => Float32];
-    wgpu::VertexBufferLayout { array_stride: LINE_SIZE as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &A }
-}
-
-/// The target configuration: colour format, depth format and MSAA sample count of the app.
-#[derive(Clone, Copy, Debug)]
-pub struct GpuTarget {
-    pub format: wgpu::TextureFormat,
-    pub depth: Option<wgpu::TextureFormat>,
-    pub samples: u32,
-    /// The device evaluates display plans (compute shaders): bodies may be drawn from them.
-    pub tess: bool,
-}
-
-impl Resources {
-    fn new(device: &wgpu::Device, t: GpuTarget, tess: Option<solidcraft_gpu::TessGpu>) -> Self {
-        let source = format!("{SHADER}\n{}", pbr::SOURCE);
-        let module =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_viewport"), source: wgpu::ShaderSource::Wgsl(source.into()) });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sc_viewport"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sc_viewport"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sc_viewport_u"),
-            size: UNIFORM_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn read_egui_pixels(device: &super::wgpu::Device, queue: &super::wgpu::Queue, texture: &super::wgpu::Texture) -> Vec<u8> {
+        use super::*;
+        let size = texture.size();
+        let stride = (size.width * 4).div_ceil(256) * 256;
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("full egui readback"),
+            size: u64::from(stride) * u64::from(size.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sc_viewport"),
-            layout: &bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
-        });
-        let depth = |compare: wgpu::CompareFunction, write: bool| -> Option<wgpu::DepthStencilState> {
-            t.depth.map(|format| wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(write),
-                depth_compare: Some(compare),
-                stencil: Default::default(),
-                bias: Default::default(),
-            })
-        };
-        let pipeline = |label: &str,
-                        vs: &str,
-                        fs: &str,
-                        buf: wgpu::VertexBufferLayout<'static>,
-                        ds: Option<wgpu::DepthStencilState>,
-                        blend: Option<wgpu::BlendState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), buffers: &[Some(buf)], compilation_options: Default::default() },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-                depth_stencil: ds,
-                multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fs),
-                    targets: &[Some(wgpu::ColorTargetState { format: t.format, blend, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
-        let glass = |label: &str, cull: wgpu::Face| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_tri"),
-                    buffers: &[Some(tri_layout())],
-                    compilation_options: Default::default(),
-                },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: Some(cull), ..Default::default() },
-                depth_stencil: depth(wgpu::CompareFunction::LessEqual, false),
-                multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_tri"),
-                    targets: &[Some(wgpu::ColorTargetState { format: t.format, blend: alpha, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let image_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sc_image"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sc_image"),
-            bind_group_layouts: &[Some(&bgl), Some(&image_bgl)],
-            immediate_size: 0,
-        });
-        const IA: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32];
-        let image = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sc_image"),
-            layout: Some(&image_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_img"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: IMG_SIZE as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &IA,
-                })],
-                compilation_options: Default::default(),
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(size.height) },
             },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-            depth_stencil: depth(wgpu::CompareFunction::LessEqual, false),
-            multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_img"),
-                targets: &[Some(wgpu::ColorTargetState { format: t.format, blend: alpha, write_mask: wgpu::ColorWrites::ALL })],
-                compilation_options: Default::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let access_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sc_access"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
-        let solid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sc_solid"),
-            bind_group_layouts: &[Some(&bgl), Some(&access_bgl)],
-            immediate_size: 0,
-        });
-        let built = [Some(tri_layout())];
-        let evaluated = [Some(planned_layout()), Some(color_layout())];
-        let solid = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, planned: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&solid_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_tri"),
-                    buffers: if planned { &evaluated[..] } else { &built[..] },
-                    compilation_options: Default::default(),
-                },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: cull, ..Default::default() },
-                depth_stencil: ds,
-                multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fs),
-                    targets: &[Some(wgpu::ColorTargetState { format: t.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        // While a section is shown: the stencil marking and the cap (see `Resources::tri_cut`).
-        let cut = |planned: bool| {
-            t.depth.filter(|f| f.has_stencil_aspect()).map(|format| {
-                // The visible surface marks the stencil: 1 where it is a back face (the cap).
-                use wgpu::StencilOperation::{Keep, Replace, Zero};
-                let face = |pass_op| wgpu::StencilFaceState { compare: wgpu::CompareFunction::Always, fail_op: Keep, depth_fail_op: Keep, pass_op };
-                let mark = wgpu::DepthStencilState {
-                    format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState { front: face(Zero), back: face(Replace), read_mask: 0xff, write_mask: 0xff },
-                    bias: Default::default(),
-                };
-                // Then the cap's back faces again, only there, at the section plane's depth.
-                let only = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Equal, ..face(Keep) };
-                let cap = wgpu::DepthStencilState {
-                    format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: wgpu::StencilState { front: only, back: only, read_mask: 0xff, write_mask: 0 },
-                    bias: Default::default(),
-                };
-                (
-                    solid("sc_tris_mark", "fs_solid", None, Some(mark), planned),
-                    solid("sc_tris_cap", "fs_solid_cut", Some(wgpu::Face::Front), Some(cap), planned),
-                )
-            })
-        };
-        let access_bind = access_texture(device, None, &access_bgl, 1, &[]);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("sc_image"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let ss_module =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_ssaa"), source: wgpu::ShaderSource::Wgsl(SS_SHADER.into()) });
-        let ss_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sc_ssaa"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let ss_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sc_ssaa"),
-            bind_group_layouts: &[Some(&ss_bgl)],
-            immediate_size: 0,
-        });
-        // The frame is premultiplied (drawn over transparent black), so it goes over the
-        // viewport's background premultiplied; the viewport's depth is left as it is.
-        let ss_blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sc_ssaa"),
-            layout: Some(&ss_layout),
-            vertex: wgpu::VertexState { module: &ss_module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-            depth_stencil: depth(wgpu::CompareFunction::Always, false),
-            multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-            fragment: Some(wgpu::FragmentState {
-                module: &ss_module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: t.format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        Resources {
-            target: t,
-            max_texture: device.limits().max_texture_dimension_2d,
-            ss_blit,
-            ss_bgl,
-            ss: None,
-            ss_ready: false,
-            image,
-            image_bgl,
-            sampler,
-            textures: Default::default(),
-            quads: Vec::new(),
-            tri: solid("sc_tris", "fs_solid", None, depth(wgpu::CompareFunction::Less, true), false),
-            tri_cut: cut(false),
-            tri_planned: solid("sc_tris_planned", "fs_solid", None, depth(wgpu::CompareFunction::Less, true), true),
-            tri_cut_planned: cut(true),
-            tess,
-            access_bgl,
-            access_bind,
-            access_version: 0,
-            tri_hl: pipeline("sc_tris_hl", "vs_tri", "fs_tri", tri_layout(), highlight_depth(t.depth), alpha),
-            pbr: pipeline("sc_pbr", "vs_pbr", "fs_pbr", pbr_layout(), depth(wgpu::CompareFunction::Less, true), None),
-            trans: pipeline("sc_trans", "vs_tri", "fs_tri", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
-            glass_far: glass("sc_glass_far", wgpu::Face::Front),
-            glass_near: glass("sc_glass_near", wgpu::Face::Back),
-            ghost: pipeline("sc_ghost", "vs_ghost", "fs_tri", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
-            xray: pipeline("sc_xray", "vs_tri", "fs_tri", tri_layout(), depth(wgpu::CompareFunction::Always, false), alpha),
-            line: pipeline("sc_lines", "vs_line", "fs_line", line_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
-            line_hidden: pipeline("sc_lines_hidden", "vs_line", "fs_line", line_layout(), depth(wgpu::CompareFunction::Greater, false), alpha),
-            overlay: pipeline("sc_overlay", "vs_line", "fs_line_all", line_layout(), depth(wgpu::CompareFunction::Always, false), alpha),
-            guide_trans: pipeline("sc_guide_trans", "vs_tri", "fs_tri_all", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
-            guide_line: pipeline("sc_guide_lines", "vs_line", "fs_line_all", line_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
-            uniform,
-            bind,
-            linear_out: t.format.is_srgb(),
-            model: Batches::default(),
-            product: Batches::default(),
-            empty: Batches::default(),
-            sketch: Batches::default(),
-            highlight: Batches::default(),
-            preview: Batches::default(),
+            size,
+        );
+        queue.submit([encoder.finish()]);
+        let slice = read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = slice.get_mapped_range().unwrap();
+        bytes.chunks_exact(stride as usize).flat_map(|row| row[..size.width as usize * 4].iter().copied()).collect()
+    }
+
+    /// For tests that look at pictures: install the headless GPU renderer (the CLI's). `false`, with
+    /// the reason printed, on a machine without a GPU adapter, and the test skips.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn test_picture_renderer() -> bool {
+        match solidcraft_viewport_gpu::capture::shared(solidcraft_gpu::env::policy().unwrap_or_else(|e| panic!("{e}"))) {
+            Ok(c) => {
+                solidcraft_engine::capture::install(std::sync::Arc::new(move |scene, cam, w, h| {
+                    c.rgba(scene, cam, w, h)
+                        .map(|rgba| solidcraft_engine::capture::Picture { rgba, renderer: c.renderer() })
+                        .map_err(|e| e.to_string())
+                }));
+                true
+            }
+            Err(e @ solidcraft_viewport_gpu::GpuError::NoAdapter(_)) if std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() => {
+                eprintln!("skipping: {e}");
+                false
+            }
+            Err(e) => panic!("{e}"),
         }
     }
 }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use test_support::{EguiFixture, test_picture_renderer};
 
-/// Depth state of faces lit over the model (hover, selection): tested, not written, and pulled a
-/// little toward the eye. They lie on the model's own faces, but the GPU evaluates a body's plan
-/// in f32 while the highlight's copy of the same triangles is evaluated on the CPU, so the two
-/// depths differ by rounding and an unbiased equal test lights the face in speckles and wedges.
-/// The bias is a few depth steps plus the face's own slope: far less than any real gap.
-fn highlight_depth(format: Option<wgpu::TextureFormat>) -> Option<wgpu::DepthStencilState> {
-    format.map(|format| wgpu::DepthStencilState {
-        format,
-        depth_write_enabled: Some(false),
-        depth_compare: Some(wgpu::CompareFunction::LessEqual),
-        stencil: Default::default(),
-        bias: HIGHLIGHT_BIAS,
-    })
-}
-
-/// See [`highlight_depth`]. Negative: toward the eye (depth grows away from it).
-const HIGHLIGHT_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: -8, slope_scale: -1.0, clamp: 0.0 };
-
-fn upload(device: &wgpu::Device, label: &str, bytes: &[u8], stride: usize) -> Option<Batch> {
-    upload_with(device, label, bytes, stride, wgpu::BufferUsages::VERTEX)
-}
-
-fn upload_with(device: &wgpu::Device, label: &str, bytes: &[u8], stride: usize, usage: wgpu::BufferUsages) -> Option<Batch> {
-    if bytes.len() < stride || stride == 0 {
-        return None;
-    }
-    let chunk = buffer_chunk(stride, device.limits().max_buffer_size);
-    let parts = bytes
-        .chunks(chunk)
-        .filter(|part| part.len() >= stride)
-        .map(|part| {
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: part, usage });
-            (buffer, u32::try_from(part.len() / stride).unwrap_or(0))
-        })
-        .collect();
-    Some(Batch { parts, chunk })
-}
-
-/// Bytes per GPU buffer for vertices of `stride` bytes: within the device's limit and a
-/// whole number of triangles and line pairs, so no primitive straddles two buffers.
-fn buffer_chunk(stride: usize, max_buffer_size: u64) -> usize {
-    let unit = stride.max(1) * 6;
-    let max = usize::try_from(max_buffer_size).unwrap_or(usize::MAX).min(1 << 30);
-    (max / unit).max(1) * unit
-}
-
-/// Triangles (3 vertices of `TRI_SIZE` bytes each, position first) ordered far to near along
-/// the view direction `back` (toward the eye), so blended glass draws back to front.
-pub fn sort_back_to_front(bytes: &[u8], back: [f32; 3]) -> Vec<u8> {
-    let tri = TRI_SIZE * 3;
-    let depth = |t: &[u8]| -> f32 {
-        let f = |o: usize| t.get(o..o + 4).and_then(|b| b.try_into().ok()).map_or(0.0, f32::from_le_bytes);
-        (0..3).map(|v| (0..3).map(|k| f(v * TRI_SIZE + k * 4) * back[k]).sum::<f32>()).sum::<f32>()
-    };
-    let mut tris: Vec<(f32, &[u8])> = bytes.chunks_exact(tri).map(|t| (depth(t), t)).collect();
-    tris.sort_by(|a, b| a.0.total_cmp(&b.0));
-    tris.into_iter().flat_map(|(_, t)| t.iter().copied()).collect()
-}
-
-impl Batches {
-    /// Re-sort the glass for a new view direction (when it turned more than about 2 degrees).
-    fn sort_glass(&mut self, queue: &wgpu::Queue, back: [f32; 3]) {
-        let (Some(g), false) = (&self.glass, self.glass_cpu.is_empty()) else { return };
-        let turned = self.glass_sorted_for.is_none_or(|s| s[0] * back[0] + s[1] * back[1] + s[2] * back[2] < 0.9994);
-        if turned {
-            let sorted = sort_back_to_front(&self.glass_cpu, back);
-            for ((buffer, _), bytes) in g.parts.iter().zip(sorted.chunks(g.chunk.max(1))) {
-                queue.write_buffer(buffer, 0, bytes);
-            }
-            self.glass_sorted_for = Some(back);
-        }
-    }
-}
-
-/// The tessellation pipeline (`shader`: its source), where display plans are evaluated: on a
-/// device that runs compute shaders with the storage buffers the evaluation binds (not WebGL2)
-/// and builds the pipeline. Elsewhere `None`, and bodies are built on the CPU: a device whose
-/// shader compiler rejects the shader (D3D12's FXC once did) only loses GPU evaluation.
-fn tessellation(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue, shader: &str) -> Option<solidcraft_gpu::TessGpu> {
-    let compute = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-        && device.limits().max_storage_buffers_per_shader_stage >= 4;
-    if !compute {
-        return None;
-    }
-    let info = adapter.get_info();
-    if hangs_on_gpu_tessellation(info.backend, &info.name) || std::env::var_os("SOLIDCRAFT_CPU_TESS").is_some() {
-        log::warn!("bodies are built on the CPU on {} ({:?})", info.name, info.backend);
-        return None;
-    }
-    match solidcraft_gpu::TessGpu::with_shader(info.name.clone(), device.clone(), queue.clone(), shader) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            log::warn!("bodies are built on the CPU on {} ({:?}): {e}", info.name, info.backend);
-            None
-        }
-    }
-}
-
-/// A device whose driver hangs on the evaluation shader, so bodies are built on the CPU there:
-/// the AMD FirePro D300/D500/D700 (Mac Pro 2013, Tahiti) under Metal, where macOS resets the GPU
-/// and the whole desktop freezes. `SOLIDCRAFT_CPU_TESS=1` forces CPU evaluation on any device.
-fn hangs_on_gpu_tessellation(backend: wgpu::Backend, name: &str) -> bool {
-    backend == wgpu::Backend::Metal && name.contains("FirePro")
-}
-
-/// Create the pipelines. Call once with the app's render state and its depth/stencil/MSAA
-/// settings. Without a stencil the section cap does not hide the inside of cut bodies. Without
-/// `gpu_meshing` (safe mode) bodies are meshed on the CPU.
-pub fn install(rs: &egui_wgpu::RenderState, depth_bits: u8, stencil_bits: u8, samples: u32, gpu_meshing: bool) -> GpuTarget {
-    let tess = if gpu_meshing { tessellation(&rs.adapter, &rs.device, &rs.queue, solidcraft_gpu::SHADER) } else { None };
-    let t = GpuTarget { format: rs.target_format, depth: egui_wgpu::depth_format_from_bits(depth_bits, stencil_bits), samples, tess: tess.is_some() };
-    let res = Resources::new(&rs.device, t, tess);
-    rs.renderer.write().callback_resources.insert(res);
-    t
-}
-
-impl egui_wgpu::CallbackTrait for ViewportCallback {
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen: &egui_wgpu::ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
-        resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        let Some(res) = resources.get_mut::<Resources>() else { return Vec::new() };
-        if self.product {
-            res.product.take(device, self.key, &self.slot, None);
-            res.product.sort_glass(queue, self.back);
-            queue.write_buffer(&res.uniform, 0, &uniform_bytes(self, self.size_px[0], self.size_px[1], res.linear_out));
-            return Vec::new();
-        }
-        res.model.take(device, self.key, &self.slot, res.tess.as_ref().map(|t| (t, &mut *encoder)));
-        res.sketch.take(device, self.sketch_key, &self.sketch_slot, None);
-        res.highlight.take(device, self.hl_key, &self.hl_slot, None);
-        res.preview.take(device, self.pv_key, &self.pv_slot, None);
-        res.model.sort_glass(queue, self.back);
-        queue.write_buffer(&res.uniform, 0, &uniform_bytes(self, self.size_px[0], self.size_px[1], res.linear_out));
-        if let Some(a) = &self.access
-            && a.version != res.access_version
-        {
-            res.access_bind = access_texture(device, Some(queue), &res.access_bgl, a.size, &a.depth);
-            res.access_version = a.version;
-        }
-        // Images: upload new or changed textures, drop removed ones, rebuild the quads.
-        res.textures.retain(|id, _| self.images.iter().any(|i| i.id == *id));
-        res.quads.clear();
-        for img in &self.images {
-            let [w, h] = img.size;
-            if w == 0 || h == 0 || img.rgba.len() != (w as usize) * (h as usize) * 4 {
-                continue;
-            }
-            if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
-                let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("sc_image"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    &img.rgba,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
-                    size,
-                );
-                let view = tex.create_view(&Default::default());
-                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("sc_image"),
-                    layout: &res.image_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&res.sampler) },
-                    ],
-                });
-                res.textures.insert(img.id, (img.version, bind));
-            }
-            let c = img.corners;
-            let uv = [[0.0_f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-            let mut bytes = Vec::with_capacity(6 * IMG_SIZE);
-            for k in [0, 1, 2, 0, 2, 3] {
-                for v in c[k].iter().chain(&uv[k]).chain(std::iter::once(&img.opacity)) {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            if let Some(b) = upload(device, "sc_image_quad", &bytes, IMG_SIZE) {
-                res.quads.push((img.id, b));
-            }
-        }
-        res.ss_ready = self.ssaa > 1.0 && res.supersample(device, encoder, self);
-        Vec::new()
-    }
-
-    fn paint(&self, info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &egui_wgpu::CallbackResources) {
-        let Some(res) = resources.get::<Resources>() else { return };
-        let vp = info.viewport_in_pixels();
-        if vp.width_px <= 0 || vp.height_px <= 0 {
-            return;
-        }
-        pass.set_viewport(vp.left_px as f32, vp.top_px as f32, vp.width_px as f32, vp.height_px as f32, 0.0, 1.0);
-        // Drawn supersampled in `prepare`: filter it down into the viewport.
-        if res.ss_ready
-            && let Some(ss) = &res.ss
-        {
-            pass.set_pipeline(&res.ss_blit);
-            pass.set_bind_group(0, &ss.bind, &[]);
-            pass.draw(0..3, 0..1);
-            return;
-        }
-        res.draw(self, pass);
-    }
-}
-
-impl Resources {
-    /// Draw the frame's scenes into `pass` (its viewport already set).
-    fn draw(&self, cb: &ViewportCallback, pass: &mut wgpu::RenderPass<'static>) {
-        let res = self;
-        pass.set_bind_group(0, &res.bind, &[]);
-        let tris = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Option<Batch>| {
-            if let Some(b) = b {
-                pass.set_pipeline(p);
-                for (buffer, count) in &b.parts {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(0..*count, 0..1);
-                }
-            }
-        };
-        let lines = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Option<Batch>| {
-            if let Some(b) = b {
-                pass.set_pipeline(p);
-                for (buffer, count) in &b.parts {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(0..6, 0..*count);
-                }
-            }
-        };
-        let (m, sk, h, pv) =
-            if cb.product { (&res.product, &res.empty, &res.empty, &res.empty) } else { (&res.model, &res.sketch, &res.highlight, &res.preview) };
-        lines(pass, &res.overlay, &m.under);
-        lines(pass, &res.overlay, &sk.under);
-        pass.set_bind_group(1, &res.access_bind, &[]);
-        let planned = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline| {
-            for d in &m.planned {
-                pass.set_pipeline(p);
-                pass.set_vertex_buffer(0, d.mesh.vertices.slice(..));
-                pass.set_vertex_buffer(1, d.colors.slice(..));
-                pass.set_index_buffer(d.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..d.mesh.index_count, 0, 0..1);
-            }
-        };
-        let sectioned = cb.clip[..3].iter().map(|c| c * c).sum::<f32>() > 0.25;
-        match (res.tri_cut.as_ref().filter(|_| sectioned), res.tri_cut_planned.as_ref()) {
-            (Some((mark, cap)), Some((mark_planned, cap_planned))) => {
-                pass.set_stencil_reference(1);
-                tris(pass, mark, &m.tris);
-                tris(pass, mark, &pv.tris);
-                planned(pass, mark_planned);
-                tris(pass, cap, &m.tris);
-                tris(pass, cap, &pv.tris);
-                planned(pass, cap_planned);
-            }
-            _ => {
-                tris(pass, &res.tri, &m.tris);
-                tris(pass, &res.tri, &pv.tris);
-                planned(pass, &res.tri_planned);
-            }
-        }
-        tris(pass, &res.pbr, &m.pbr);
-        tris(pass, &res.tri_hl, &h.tris);
-        lines(pass, &res.line, &m.lines);
-        lines(pass, &res.line, &sk.lines);
-        lines(pass, &res.line_hidden, &m.hidden);
-        lines(pass, &res.line_hidden, &h.hidden);
-        lines(pass, &res.line, &pv.lines);
-        lines(pass, &res.line, &h.lines);
-        lines(pass, &res.guide_line, &h.guide_lines);
-        for (id, q) in res.quads.iter().filter(|_| !cb.product) {
-            if let Some((_, bind)) = res.textures.get(id) {
-                pass.set_pipeline(&res.image);
-                pass.set_bind_group(1, bind, &[]);
-                for (buffer, count) in &q.parts {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(0..*count, 0..1);
-                }
-            }
-        }
-        tris(pass, &res.ghost, &pv.ghost);
-        tris(pass, &res.glass_far, &m.glass);
-        tris(pass, &res.glass_near, &m.glass);
-        tris(pass, &res.trans, &m.trans);
-        tris(pass, &res.trans, &sk.trans);
-        tris(pass, &res.trans, &h.trans);
-        tris(pass, &res.guide_trans, &h.guide_trans);
-        tris(pass, &res.xray, &pv.xray);
-        lines(pass, &res.overlay, &m.overlays);
-        lines(pass, &res.overlay, &sk.overlays);
-        lines(pass, &res.overlay, &h.overlays);
-    }
-}
-
-impl Resources {
-    /// Draw the frame supersampled (`cb.ssaa` times the viewport's pixels each way, within the
-    /// device's texture limit and the memory budget) into textures of the viewport's kind.
-    /// `false` when it cannot be (too small a gain, a zero-sized viewport): drawn as usual.
-    fn supersample(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, cb: &ViewportCallback) -> bool {
-        let Some(size) = supersampled_size(cb.size_px, cb.ssaa, self.max_texture, self.target.samples) else {
-            self.ss = None;
-            return false;
-        };
-        if self.ss.as_ref().is_none_or(|ss| ss.size != size) {
-            self.ss = Some(self.supersampled(device, size));
-        }
-        let Some(ss) = &self.ss else { return false };
-        let depth_format = self.target.depth;
-        let mut pass = encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sc_ssaa"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &ss.color,
-                    depth_slice: None,
-                    resolve_target: ss.resolve.as_ref(),
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: ss.depth.as_ref().map(|view| wgpu::RenderPassDepthStencilAttachment {
-                    view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
-                    stencil_ops: depth_format
-                        .filter(|f| f.has_stencil_aspect())
-                        .map(|_| wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            })
-            .forget_lifetime();
-        pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-        self.draw(cb, &mut pass);
-        true
-    }
-
-    /// Textures for a supersampled frame of `size` pixels.
-    fn supersampled(&self, device: &wgpu::Device, size: [u32; 2]) -> Supersampled {
-        let t = self.target;
-        let texture = |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: samples,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let samples = t.samples.max(1);
-        let sampled = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let (color, resolve) = if samples > 1 {
-            (texture("sc_ssaa_ms", t.format, samples, wgpu::TextureUsages::RENDER_ATTACHMENT), Some(texture("sc_ssaa", t.format, 1, sampled)))
-        } else {
-            (texture("sc_ssaa", t.format, 1, sampled), None)
-        };
-        let depth = t.depth.map(|f| texture("sc_ssaa_depth", f, samples, wgpu::TextureUsages::RENDER_ATTACHMENT));
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sc_ssaa"),
-            layout: &self.ss_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(resolve.as_ref().unwrap_or(&color)) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-        Supersampled { size, color, resolve, depth, bind }
-    }
+/// The shader's analysis colours and flags for the theme's colours.
+pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 36] {
+    solidcraft_viewport_gpu::view::analysis_colors(c)
 }
 
 /// The backends the offscreen tests start, chosen once per test process as the app chooses them
@@ -1336,13 +375,14 @@ impl Resources {
 pub(crate) fn offscreen_backends() -> wgpu::Backends {
     static CHOSEN: std::sync::OnceLock<wgpu::Backends> = std::sync::OnceLock::new();
     *CHOSEN.get_or_init(|| {
-        let default = wgpu::InstanceDescriptor::new_without_display_handle_from_env().backends;
+        let default = solidcraft_viewport_gpu::instance_descriptor_from_env().backends;
         if !cfg!(target_os = "windows") || std::env::var("WGPU_BACKEND").is_ok_and(|v| !v.trim().is_empty()) {
             return default;
         }
         let hardware = |backends: wgpu::Backends| {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = backends;
+            desc.backend_options.dx12.shader_compiler = solidcraft_viewport_gpu::dx12_compiler();
             let adapters = pollster::block_on(wgpu::Instance::new(desc).enumerate_adapters(backends));
             adapters.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
         };
@@ -1350,15 +390,63 @@ pub(crate) fn offscreen_backends() -> wgpu::Backends {
     })
 }
 
-/// A device of its own for an offscreen render or check (`None` without a GPU adapter), on
-/// [`offscreen_backends`].
+/// Held while a test starts an instance, adapter or device: starting an instance scans the Vulkan
+/// drivers, and tests doing that side by side crashed the test process inside the Vulkan loader
+/// (`loader_icd_scan`). Rendering on the devices still runs side by side.
 #[cfg(all(test, not(target_arch = "wasm32")))]
-fn offscreen_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+fn offscreen_starting() -> std::sync::MutexGuard<'static, ()> {
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    STARTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The adapter an offscreen test opens under `policy` (`SOLIDCRAFT_GPU`, #9040), on
+/// [`offscreen_backends`]; call it holding [`offscreen_starting`]. Under `auto` (the variable
+/// unset) wgpu's default adapter, as before; under `hardware` or `software` the one
+/// `solidcraft_viewport_gpu::select` picks for headless pictures of that tier, so `software` keeps the
+/// tests off the hardware GPU; under `cpu`, as for pictures, none. `None` when none qualifies.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn offscreen_adapter(policy: solidcraft_viewport_gpu::select::Policy) -> Option<wgpu::Adapter> {
+    use solidcraft_viewport_gpu::select::Policy;
+    let mut desc = solidcraft_viewport_gpu::instance_descriptor_from_env();
     desc.backends = offscreen_backends();
     let instance = wgpu::Instance::new(desc);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+    match policy {
+        Policy::Auto => pollster::block_on(instance.request_adapter(&Default::default())).ok(),
+        Policy::Hardware | Policy::Software => {
+            let found = pollster::block_on(instance.enumerate_adapters(offscreen_backends()));
+            solidcraft_viewport_gpu::select::pick_among(found, policy).map(|(adapter, _)| adapter)
+        }
+        Policy::Cpu => None,
+    }
+}
+
+/// The test process's offscreen device, for an offscreen render or check: started once, on
+/// [`offscreen_own_device`], and shared by every test after it (#13395). A new device for every
+/// render also compiled the viewport's pipelines anew: 28 renders took 55 s, on one device 4 s.
+/// `None` when [`offscreen_own_device`] is; only a device is kept, so after a failed start (a GPU
+/// briefly out of memory) the next test tries again rather than every later one skipping. A test
+/// that loses its device, or changes how the device reports errors or its loss, takes
+/// [`offscreen_own_device`] instead.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn offscreen_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    static SHARED: std::sync::Mutex<Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)>> = std::sync::Mutex::new(None);
+    let mut shared = SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if shared.is_none() {
+        *shared = offscreen_own_device();
+    }
+    shared.clone()
+}
+
+/// A device of its own for an offscreen test (`None` without a GPU adapter the `SOLIDCRAFT_GPU`
+/// policy admits, or when the variable names no policy: [`solidcraft_gpu::env`]), on [`offscreen_backends`]. One test at a
+/// time starts its instance, adapter and device ([`offscreen_starting`]).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn offscreen_own_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let policy = solidcraft_gpu::env::policy().map_err(|e| eprintln!("no offscreen device: {e}")).ok()?;
+    let _one_at_a_time = offscreen_starting();
+    let adapter = offscreen_adapter(policy)?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: solidcraft_viewport_gpu::depth_features(&adapter),
         required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
         ..Default::default()
     }))
@@ -1371,7 +459,7 @@ fn offscreen_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn offscreen_tessellates(shader: &str) -> Option<bool> {
     let (adapter, device, queue) = offscreen_device()?;
-    Some(tessellation(&adapter, &device, &queue, shader).is_some())
+    Some(solidcraft_viewport_gpu::view::tessellation(&adapter, &device, &queue, shader, solidcraft_gpu::env::force_cpu_tessellation()).is_some())
 }
 
 /// Render `scene` offscreen on a device of its own, through the viewport's real resources and
@@ -1401,18 +489,76 @@ pub(crate) fn render_offscreen(
         back,
         eye,
         size,
-        Offscreen { tess, product: false, srgb: false, analysis, analysis_colors: colors, ssaa: 1.0 },
+        Offscreen {
+            tess,
+            product_lights: None,
+            product: false,
+            srgb: false,
+            analysis,
+            analysis_colors: colors,
+            ssaa: 1.0,
+            ao_radius: 0.0,
+            ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
+        },
     )
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn render_product_offscreen(
     scene: GpuScene,
+    highlight: Option<GpuScene>,
     view_proj: [[f32; 4]; 4],
     back: [f32; 3],
     eye: [f32; 4],
     size: u32,
     srgb: bool,
+    product_lights: Option<Vec<[f32; 16]>>,
+) -> Option<Vec<u8>> {
+    offscreen(
+        scene,
+        highlight,
+        view_proj,
+        back,
+        eye,
+        size,
+        Offscreen {
+            tess: None,
+            product_lights,
+            product: true,
+            srgb,
+            analysis: [0.0; 8],
+            analysis_colors: [0.0; 36],
+            ssaa: 1.0,
+            ao_radius: 0.0,
+            ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
+        },
+    )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+struct Offscreen<'a> {
+    tess: Option<&'a str>,
+    /// The Render workspace's analytic preview lights (`Frame::product_lights`); `None` draws the
+    /// product without them.
+    product_lights: Option<Vec<[f32; 16]>>,
+    product: bool,
+    srgb: bool,
+    analysis: [f32; 8],
+    analysis_colors: [f32; 36],
+    ssaa: f32,
+    ao_radius: f32,
+    ao_samples: u32,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn render_ao_offscreen(
+    scene: GpuScene,
+    view_proj: [[f32; 4]; 4],
+    back: [f32; 3],
+    eye: [f32; 4],
+    size: u32,
+    tess: Option<&str>,
+    ao_radius: f32,
 ) -> Option<Vec<u8>> {
     offscreen(
         scene,
@@ -1421,18 +567,18 @@ pub(crate) fn render_product_offscreen(
         back,
         eye,
         size,
-        Offscreen { tess: None, product: true, srgb, analysis: [0.0; 8], analysis_colors: [0.0; 36], ssaa: 1.0 },
+        Offscreen {
+            tess,
+            product_lights: None,
+            product: false,
+            srgb: false,
+            analysis: [0.0; 8],
+            analysis_colors: [0.0; 36],
+            ssaa: 1.0,
+            ao_radius,
+            ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
+        },
     )
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-struct Offscreen<'a> {
-    tess: Option<&'a str>,
-    product: bool,
-    srgb: bool,
-    analysis: [f32; 8],
-    analysis_colors: [f32; 36],
-    ssaa: f32,
 }
 
 /// [`render_offscreen`] of a scene supersampled `ssaa` times (1: off).
@@ -1452,7 +598,50 @@ pub(crate) fn render_offscreen_ssaa(
         back,
         eye,
         size,
-        Offscreen { tess: None, product: false, srgb: false, analysis: [0.0; 8], analysis_colors: [0.0; 36], ssaa },
+        Offscreen {
+            tess: None,
+            product_lights: None,
+            product: false,
+            srgb: false,
+            analysis: [0.0; 8],
+            analysis_colors: [0.0; 36],
+            ssaa,
+            ao_radius: 0.0,
+            ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
+        },
+    )
+}
+
+/// [`render_offscreen`] of a scene with ambient occlusion of `ao_radius` (world units; 0: off),
+/// `ao_samples` samples per pixel.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn render_offscreen_ao(
+    scene: GpuScene,
+    view_proj: [[f32; 4]; 4],
+    back: [f32; 3],
+    eye: [f32; 4],
+    size: u32,
+    ao_radius: f32,
+    ao_samples: u32,
+) -> Option<Vec<u8>> {
+    offscreen(
+        scene,
+        None,
+        view_proj,
+        back,
+        eye,
+        size,
+        Offscreen {
+            tess: None,
+            product_lights: None,
+            product: false,
+            srgb: false,
+            analysis: [0.0; 8],
+            analysis_colors: [0.0; 36],
+            ssaa: 1.0,
+            ao_radius,
+            ao_samples,
+        },
     )
 }
 
@@ -1466,18 +655,22 @@ fn offscreen(
     size: u32,
     options: Offscreen<'_>,
 ) -> Option<Vec<u8>> {
-    let Offscreen { tess, product, srgb, analysis, analysis_colors, ssaa } = options;
+    let Offscreen { tess, product_lights, product, srgb, analysis, analysis_colors, ssaa, ao_radius, ao_samples } = options;
     let (adapter, device, queue) = offscreen_device()?;
     eprintln!("offscreen adapter: {:?}", adapter.get_info().backend);
     let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
-    let depth = wgpu::TextureFormat::Depth24PlusStencil8;
-    let compute = tess.and_then(|shader| tessellation(&adapter, &device, &queue, shader));
-    let target = GpuTarget { format, depth: Some(depth), samples: 1, tess: compute.is_some() };
+    let depth = solidcraft_viewport_gpu::depth_format(&device, true);
+    let compute = tess.and_then(|shader| {
+        solidcraft_viewport_gpu::view::tessellation(&adapter, &device, &queue, shader, solidcraft_gpu::env::force_cpu_tessellation())
+    });
+    let target = GpuTarget { format, depth: Some(depth), samples: 1, tess: compute.is_some(), oit: false };
     let mut resources = egui_wgpu::CallbackResources::default();
-    resources.insert(Resources::new(&device, target, compute));
+    resources.insert(Renderer::new(&device, target, compute));
     let none = || Arc::new(Mutex::new(None));
-    let cb = ViewportCallback {
+    let cb = solidcraft_viewport_egui::ViewportCallback(Frame {
+        product_lights,
         product,
+        upload_error: None,
         key: 1,
         slot: Arc::new(Mutex::new(Some(scene))),
         sketch_key: 0,
@@ -1486,19 +679,30 @@ fn offscreen(
         hl_slot: Arc::new(Mutex::new(highlight)),
         pv_key: 0,
         pv_slot: none(),
+        pv_hide: false,
+        preview_bounds: None,
         view_proj,
+        turned_depth: None,
         back,
         size_px: [size as f32; 2],
         clip: [0.0; 4],
         cap: [0.0; 4],
         images: Vec::new(),
+        clouds: Vec::new(),
         analysis,
         analysis_colors,
         access: None,
         outline: false,
         eye,
+        ao_radius,
+        ao_samples,
         ssaa,
-    };
+        sky: [0.0; 4],
+        hover_tint: [0.0; 3],
+        selection_tint: [0.0; 3],
+        hatch: Default::default(),
+        moving: None,
+    });
     let texture = |format, usage| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen"),
@@ -1563,52 +767,840 @@ fn offscreen(
     Some(bytes)
 }
 
-/// Uniform bytes for a frame.
-pub fn uniform_bytes(cb: &ViewportCallback, w: f32, h: f32, linear: bool) -> Vec<u8> {
-    let mut v: Vec<f32> = cb.view_proj.iter().flatten().copied().collect();
-    v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
-    v.extend([w.max(1.0), h.max(1.0), 2e-4, if cb.outline { 1.0 } else { 0.0 }]);
-    v.extend(cb.clip);
-    v.extend(cb.cap);
-    v.extend(cb.analysis);
-    match &cb.access {
-        Some(a) => {
-            v.extend(a.u);
-            v.extend(a.v);
-        }
-        None => v.extend([0.0; 8]),
-    }
-    v.extend(cb.eye);
-    v.extend(cb.analysis_colors);
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+/// A viewport renderer kept on an offscreen device of its own, for timing frames (prepare, paint,
+/// and the GPU finishing them) as the window would draw them. Scale measurements only.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) struct OffscreenFrames {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    resources: egui_wgpu::CallbackResources,
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    size: u32,
 }
 
-/// The shader's analysis colours (`ana_c`: draft positive, between, negative; reachable,
-/// blocked; curvature flat, middle, tight; alpha 1) and flags (`ana_f.x`: 1 to stripe the bad
-/// faces).
-pub fn analysis_colors(c: &crate::theme::AnalysisColors) -> [f32; 36] {
-    let mut v = [0.0; 36];
-    let colors = c.draft.iter().chain(&c.access).chain(&c.curvature).flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 1.0]);
-    for (slot, x) in v.iter_mut().zip(colors) {
-        *slot = x;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl OffscreenFrames {
+    /// `None` without a GPU adapter. With `tess`, planned bodies are evaluated on the GPU.
+    pub(crate) fn new(size: u32, tess: bool) -> Option<OffscreenFrames> {
+        let (adapter, device, queue) = offscreen_device()?;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = solidcraft_viewport_gpu::depth_format(&device, true);
+        let compute = if tess {
+            solidcraft_viewport_gpu::view::tessellation(
+                &adapter,
+                &device,
+                &queue,
+                solidcraft_viewport_gpu::SHADER,
+                solidcraft_gpu::env::force_cpu_tessellation(),
+            )
+        } else {
+            None
+        };
+        let target = GpuTarget { format, depth: Some(depth), samples: 1, tess: compute.is_some(), oit: false };
+        let mut resources = egui_wgpu::CallbackResources::default();
+        resources.insert(Renderer::new(&device, target, compute));
+        let texture = |format, usage| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("offscreen frames"),
+                    size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let color = texture(format, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let depth = texture(depth, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        Some(OffscreenFrames { device, queue, resources, color, depth, size })
     }
-    v[32] = if c.hatch { 1.0 } else { 0.0 };
-    v
+
+    /// What the renderer can do, as the viewport is told when the window's renderer is
+    /// installed (plans evaluated, order-independent transparency).
+    pub(crate) fn target(&self) -> Option<GpuTarget> {
+        self.resources.get::<Renderer>().map(Renderer::target)
+    }
+
+    /// Whether the device evaluates plans (so scenes should be built with `tess`).
+    pub(crate) fn tessellates(&self) -> bool {
+        self.resources.get::<Renderer>().is_some_and(|r| r.target().tess)
+    }
+
+    /// Draw one frame and wait for the GPU: milliseconds from `prepare` to the work finishing.
+    pub(crate) fn frame(&mut self, frame: Frame) -> f64 {
+        let [prepare, paint, wait] = self.frame_parts(frame);
+        prepare + paint + wait
+    }
+
+    /// [`Self::frame`] in its parts, in milliseconds: the renderer's `prepare` (uploads, culling),
+    /// recording the draws (`paint`), and the GPU's work until it has finished.
+    pub(crate) fn frame_parts(&mut self, frame: Frame) -> [f64; 3] {
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let started = std::time::Instant::now();
+        let cb = solidcraft_viewport_egui::ViewportCallback(frame);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [self.size, self.size], pixels_per_point: 1.0 };
+        let extra = egui_wgpu::CallbackTrait::prepare(&cb, &self.device, &self.queue, &screen, &mut encoder, &mut self.resources);
+        let prepare = ms(started);
+        let painted = std::time::Instant::now();
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("offscreen frames"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Store }),
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(self.size as f32, self.size as f32));
+            let info = egui::PaintCallbackInfo { viewport: rect, clip_rect: rect, pixels_per_point: 1.0, screen_size_px: [self.size, self.size] };
+            egui_wgpu::CallbackTrait::paint(&cb, info, &mut pass, &self.resources);
+        }
+        let paint = ms(painted);
+        let waited = std::time::Instant::now();
+        self.queue.submit(extra.into_iter().chain([encoder.finish()]));
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        [prepare, paint, ms(waited)]
+    }
+
+    /// What the model scene's last change uploaded.
+    pub(crate) fn uploads(&self) -> solidcraft_viewport_gpu::view::UploadStats {
+        self.resources.get::<Renderer>().map(Renderer::uploads).unwrap_or_default()
+    }
+
+    /// What the last frame drew.
+    pub(crate) fn stats(&self) -> DrawStats {
+        self.resources.get::<Renderer>().and_then(|r| r.stats().lock().ok().map(|s| *s)).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use egui_wgpu::wgpu::{self, naga};
-
-    /// Only the FirePro under Metal skips GPU evaluation; the same card under another backend
-    /// and other Metal GPUs keep it.
+    /// The web app drew its scene at 1x whatever Graphics said (#11622). It now takes its sample
+    /// count by the desktop's rule: the saved choice where the browser's device draws it, else
+    /// the default it supports, and 1x on WebGL, where Graphics offers 1x alone.
     #[test]
-    fn firepro_under_metal_builds_bodies_on_the_cpu() {
-        assert!(super::hangs_on_gpu_tessellation(wgpu::Backend::Metal, "AMD FirePro D500"));
-        assert!(super::hangs_on_gpu_tessellation(wgpu::Backend::Metal, "AMD FirePro D700"));
-        assert!(!super::hangs_on_gpu_tessellation(wgpu::Backend::Metal, "Apple M2"));
-        assert!(!super::hangs_on_gpu_tessellation(wgpu::Backend::Metal, "AMD Radeon Pro 560X"));
-        assert!(!super::hangs_on_gpu_tessellation(wgpu::Backend::Vulkan, "AMD FirePro W5100"));
+    fn the_scene_takes_the_chosen_antialiasing_where_the_backend_draws_it() {
+        use egui_wgpu::wgpu::Backend;
+        // WebGPU guarantees 1x and 4x for the scene's formats.
+        assert_eq!(super::scene_samples(Backend::BrowserWebGpu, 4, &[1, 4]), 4, "the default");
+        assert_eq!(super::scene_samples(Backend::BrowserWebGpu, 1, &[1, 4]), 1, "Off");
+        assert_eq!(super::scene_samples(Backend::BrowserWebGpu, 8, &[1, 4]), 4, "a desktop choice the browser lacks");
+        assert_eq!(super::scene_samples(Backend::Gl, 4, &[1, 4]), 1, "WebGL");
+        assert_eq!(super::scene_sample_choices(Backend::BrowserWebGpu, vec![1, 4]), [1, 4]);
+        assert_eq!(super::scene_sample_choices(Backend::Gl, vec![1, 4]), [1]);
+        assert_eq!(super::scene_sample_choices(Backend::Vulkan, vec![1, 2, 4, 8]), [1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn blur_radius_schedule_and_hostile_values() {
+        use crate::blur::{schedule, validate_radius};
+        for radius in [f32::NAN, f32::INFINITY, -1.0, 60.01] {
+            assert!(validate_radius(radius).is_err());
+            assert!(schedule(radius).is_none());
+        }
+        assert!(schedule(0.0).is_none());
+        for (radius, steps) in [(1.0, 2), (8.0, 2), (9.0, 3), (18.0, 3), (19.0, 4), (30.0, 4), (31.0, 5), (40.0, 5), (60.0, 5)] {
+            let (actual, offset) = schedule(radius).unwrap();
+            assert_eq!(actual, steps);
+            assert!(offset.is_finite() && offset > 0.0);
+            let variance = (35.0 / 18.0) * (4.0_f32.powi(steps as i32) - 1.0);
+            assert!((offset * variance.sqrt() - radius / 2.0).abs() < 0.0001);
+        }
+        for cap in 2..=5 {
+            let (steps, offset) = crate::blur::schedule_capped(40.0, cap).unwrap();
+            assert_eq!(steps, cap);
+            let variance = (35.0 / 18.0) * (4.0_f32.powi(steps as i32) - 1.0);
+            assert!((offset * variance.sqrt() - 20.0).abs() < 0.0001, "tier cap must preserve target radius");
+        }
+    }
+
+    #[test]
+    fn blur_guard_threshold_idle_minimum_and_session_undo() {
+        let mut guard = crate::blur::Guard::default();
+        let radius = 40.0;
+        for _ in 0..59 {
+            guard.observe(radius, 23.0, true);
+        }
+        assert_eq!((guard.cap, guard.streak, guard.notice), (5, 59, false));
+        guard.observe(radius, 23.0, false); // idle, unavailable, hidden or no actual paint
+        assert_eq!((guard.cap, guard.streak), (5, 0));
+        for _ in 0..59 {
+            guard.observe(radius, 23.0, true);
+        }
+        guard.observe(radius, 22.0, true); // strictly over budget
+        assert_eq!((guard.cap, guard.streak), (5, 0));
+        for _ in 0..59 {
+            guard.observe(radius, 23.0, true);
+        }
+        assert_eq!(guard.cap, 5);
+        guard.observe(radius, 23.0, true);
+        assert_eq!((guard.cap, guard.notice), (4, true));
+        guard.notice = false; // Dismiss does not stop later reductions or reannounce.
+        for _ in 0..180 {
+            guard.observe(radius, 23.0, true);
+        }
+        assert_eq!((guard.cap, guard.streak, guard.notice), (2, 0, false));
+        assert_eq!(crate::blur::schedule_capped(radius, guard.cap).unwrap().0, 2);
+        assert_eq!(radius, 40.0, "quality guard never turns radius down or off");
+        guard.undo();
+        assert_eq!((guard.cap, guard.notice, guard.opted_out), (5, false, true));
+        guard.reset(); // theme/radius changes do not revoke the session opt-out
+        for _ in 0..120 {
+            guard.observe(18.0, 23.0, true);
+        }
+        assert_eq!(guard.cap, 5);
+        for radius in [0.0, 1.0, 8.0] {
+            let mut guard = crate::blur::Guard::default();
+            for _ in 0..120 {
+                guard.observe(radius, 23.0, true);
+            }
+            assert_eq!((guard.cap, guard.notice), (5, false));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blur_guard_requires_consecutive_visible_actual_paints() {
+        let ctx = egui::Context::default();
+        let mut session = crate::blur::Session::default();
+        let mut time = 0.0;
+        let mut feed =
+            |session: &mut crate::blur::Session, rendered: bool, continuous: bool, visible: bool, available: bool, revision: u64, radius: f32| {
+                time += 0.023;
+                let mut raw = egui::RawInput { time: Some(time), ..Default::default() };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().occluded = Some(!visible);
+                ctx.run_ui(raw, |ui| {
+                    ui.ctx().request_repaint(); // Deterministic harness only; product never does this for sampling.
+                    let paint = rendered.then(|| crate::blur::PaintedFrame {
+                        frame: ui.ctx().cumulative_frame_nr().saturating_sub(1),
+                        interval_ms: Some(23.0),
+                        continuous,
+                    });
+                    session.sample(ui.ctx(), revision, radius, available, paint);
+                    session.sample(ui.ctx(), revision, radius, available, paint); // egui re-pass duplicate
+                })
+                .textures_delta
+                .clear();
+            };
+        feed(&mut session, false, true, true, true, 1, 40.0);
+        feed(&mut session, false, true, true, true, 1, 40.0);
+        for _ in 0..59 {
+            feed(&mut session, true, true, true, true, 1, 40.0);
+        }
+        assert_eq!((session.guard.cap, session.guard.streak), (5, 59));
+        for (rendered, continuous, visible, available) in
+            [(false, true, true, true), (true, false, true, true), (true, true, false, true), (true, true, true, false)]
+        {
+            feed(&mut session, rendered, continuous, visible, available, 1, 40.0);
+            assert_eq!((session.guard.cap, session.guard.streak), (5, 0));
+            feed(&mut session, true, true, true, true, 1, 40.0);
+            assert_eq!(session.guard.streak, 1);
+        }
+        feed(&mut session, true, true, true, true, 2, 40.0); // theme contents changed
+        assert_eq!(session.guard.streak, 0);
+        feed(&mut session, true, true, true, true, 2, 18.0); // radius changed
+        assert_eq!(session.guard.streak, 0);
+        for _ in 0..59 {
+            feed(&mut session, true, true, true, true, 2, 18.0);
+        }
+        assert_eq!((session.guard.cap, session.guard.streak), (5, 59));
+        feed(&mut session, true, true, true, true, 2, 18.0);
+        assert_eq!((session.guard.cap, session.guard.notice), (2, true));
+        session.guard.undo();
+        feed(&mut session, true, true, true, true, 3, 40.0);
+        for _ in 0..100 {
+            feed(&mut session, true, true, true, true, 3, 40.0);
+        }
+        assert_eq!((session.guard.cap, session.guard.opted_out), (5, true));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blur_target_budget_rejects_empty_and_excessive_sizes() {
+        for size in [[0, 1], [1, 0], [u32::MAX, 2], [16384, 16384]] {
+            assert!(crate::blur::fixture_budget(size, 5).is_none());
+        }
+        for steps in 2..=5 {
+            assert!(crate::blur::fixture_budget([1, 1], steps).is_some());
+            assert!(crate::blur::fixture_budget([800, 600], steps).is_some());
+        }
+    }
+
+    /// Full egui GPU harness: actual app UI, callbacks, fonts, marker slots and pass owner.
+    /// This is intentionally distinct from model-only `ui.render`/OffscreenFrames.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct BlurFixture {
+        app: crate::SolveApp,
+        ctx: egui::Context,
+        renderer: std::sync::Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
+        adapter: egui_wgpu::wgpu::Adapter,
+        device: egui_wgpu::wgpu::Device,
+        queue: egui_wgpu::wgpu::Queue,
+        output: egui_wgpu::wgpu::Texture,
+        size: [u32; 2],
+        jobs: usize,
+        root_transform: egui::emath::TSTransform,
+        root_layer: Option<egui::LayerId>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl BlurFixture {
+        fn radius(&mut self, radius: f32) {
+            // Explicit PR5 rendering harness activation, independent of theme declarations.
+            self.app.blur_session.harness_radius = Some(radius);
+            self.app.blur.set_radius(radius).unwrap();
+        }
+        fn new(srgb: bool, policy: crate::blur::FixturePolicy) -> Option<Self> {
+            use super::*;
+            let Some((adapter, device, queue)) = offscreen_device() else {
+                assert!(std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none(), "GPU adapter required for blur fixture");
+                eprintln!("skipped blur fixture: no admitted adapter/device");
+                return None;
+            };
+            let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
+            let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&device, format, Default::default())));
+            let mut app = crate::test_support::app_with_script(serde_json::json!({"commands":[
+                {"command":"solid.box", "params":{"length":40,"width":30,"height":25}}
+            ]}));
+            app.home.open = false;
+            app.preferences.ambient_occlusion = false;
+            app.cpu_meshing = true;
+            app.cam.distance = 110.0;
+            app.cam.target = solidcore_record::Vec3::new(20.0, 15.0, 12.5);
+            let window = GpuTarget { format, depth: None, samples: 1, tess: false, oit: false };
+            let scene = GpuTarget { depth: Some(solidcraft_viewport_gpu::depth_format(&device, true)), ..window };
+            let view = Renderer::with_window_target(&device, scene, window, None);
+            app.viewport.gpu = Some(view.target());
+            app.viewport.draw_stats = Some(view.stats());
+            renderer.write().callback_resources.insert(view);
+            app.blur = crate::blur::fixture_state(&adapter, &device, &queue, &renderer, format, policy);
+            assert_eq!(
+                app.blur.software_adapter(),
+                adapter.get_info().device_type == wgpu::DeviceType::Cpu,
+                "fixture must retain real adapter identity"
+            );
+            if policy == crate::blur::FixturePolicy::Rendering {
+                assert_eq!(app.blur.capability(), crate::blur::Capability::Available, "blur fixture requires real rendering capabilities");
+            }
+            let size = [800, 600];
+            let output = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("full egui fixture"),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let ctx = crate::fonts::test_context();
+            Some(Self {
+                app,
+                ctx,
+                renderer,
+                adapter,
+                device,
+                queue,
+                output,
+                size,
+                jobs: 0,
+                root_transform: egui::emath::TSTransform::IDENTITY,
+                root_layer: None,
+            })
+        }
+
+        fn frame(&mut self) -> f64 {
+            let started = std::time::Instant::now();
+            // Keep local layout/input stationary, then transform only after emission.
+            if let Some(layer) = self.root_layer {
+                self.ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(self.size[0] as f32, self.size[1] as f32))),
+                time: Some(1.0),
+                focused: true,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let transform = self.root_transform;
+            let mut root_layer = None;
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                root_layer = Some(ui.layer_id());
+                app.logic(ui.ctx());
+                app.ui(ui);
+                ui.ctx().set_transform_layer(ui.layer_id(), transform);
+            });
+            self.root_layer = root_layer;
+            self.jobs = super::test_support::paint_egui_output(&self.ctx, &mut out, &self.renderer, &self.device, &self.queue, &self.output);
+            started.elapsed().as_secs_f64() * 1000.0
+        }
+
+        fn pixels(&self, source: bool) -> Vec<u8> {
+            let texture = if source { self.app.blur.source_texture().unwrap() } else { self.output.clone() };
+            super::test_support::read_egui_pixels(&self.device, &self.queue, &texture)
+        }
+
+        fn evidence(&self, name: &str) {
+            let directory = std::env::var_os("SOLIDCRAFT_BLUR_EVIDENCE");
+            let goldens = std::env::var_os("SOLIDCRAFT_BLUR_GOLDENS");
+            if directory.is_none() && goldens.is_none() {
+                return;
+            }
+            let image = image::RgbaImage::from_raw(self.size[0], self.size[1], self.pixels(false)).unwrap();
+            if let Some(dir) = directory {
+                let path = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&path).unwrap();
+                image.save(path.join(format!("{name}.png"))).unwrap();
+                std::fs::write(path.join(format!("{name}-counters.json")), serde_json::to_vec_pretty(&self.app.blur.counters()).unwrap()).unwrap();
+            }
+            if let Some(goldens) = goldens {
+                let expected = image::open(std::path::PathBuf::from(goldens).join(format!("{name}.png"))).unwrap().to_rgba8();
+                assert_eq!(image.as_raw(), expected.as_raw(), "golden {name}");
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blur_production_policy_rejects_software_adapter() {
+        use crate::blur::{Capability, FixturePolicy};
+        let Some(mut f) = BlurFixture::new(false, FixturePolicy::Production) else { return };
+        if solidcraft_viewport_gpu::select::tier_of(f.adapter.get_info().device_type) != solidcraft_viewport_gpu::select::Tier::Software {
+            eprintln!("skipped software policy assertion: selected adapter is not software");
+            return;
+        }
+        let unavailable = Capability::Unavailable("software adapter (gpu-software)");
+        assert_eq!(f.app.blur.capability(), unavailable);
+        f.radius(18.0);
+        for _ in 0..6 {
+            f.frame();
+            assert_eq!(f.app.blur.radius(), 18.0, "each prepared fallback frame retains the requested radius");
+        }
+        assert_eq!(f.app.blur.capability(), unavailable);
+        assert_eq!(f.app.blur.radius(), 18.0, "production fallback preserves the actual requested radius through prepare_blur");
+        assert_eq!(f.app.blur_session.harness_radius, Some(18.0));
+        assert_eq!(crate::prefs::blur_availability(&f.app), crate::theme_options::Availability::Unavailable("prefs.blur_software"));
+        let counts = f.app.blur.counters();
+        assert_eq!((counts.textures_created, counts.buffers_created, counts.bind_groups_created, counts.pipelines_created), (0, 0, 0, 0));
+        assert_eq!((counts.markers_emitted, counts.markers_drawn), (0, 0));
+        assert_eq!(counts.live_bytes, 0);
+        assert!(f.app.blur.source_texture().is_none());
+        assert!(f.renderer.read().frame_compositor.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blur_offered_zero_has_no_effect_work() {
+        let Some(mut f) = BlurFixture::new(false, crate::blur::FixturePolicy::Production) else { return };
+        assert!(f.app.blur_session.harness_radius.is_none(), "zero must come from the declared theme option");
+        crate::prefs::control(
+            &mut f.app,
+            &serde_json::json!({"theme_import":{
+                "format":"solidcraft-theme/1", "name":"Zero blur", "base":"dark",
+                "options":[{"id":"blur","type":"range","default":0}]
+            }}),
+        )
+        .unwrap();
+        for _ in 0..6 {
+            f.frame();
+        }
+        assert!(crate::theme::blur_intent(&f.ctx).offered);
+        assert_eq!(crate::theme::blur_intent(&f.ctx).radius, 0.0);
+        assert_eq!(f.app.blur.radius(), 0.0);
+        assert!(f.app.blur_session.harness_radius.is_none());
+        let counters = serde_json::to_value(f.app.blur.counters()).unwrap();
+        for (name, count) in counters.as_object().unwrap() {
+            assert_eq!(count, 0, "{name}");
+        }
+        assert!(f.renderer.read().frame_compositor.is_none());
+        assert!(f.app.blur.painted_frame().is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blur_search_picker_popup_and_tooltips_keep_native_backing() {
+        use crate::ui_kit::{SearchChoice, SearchPicker};
+        let Some(mut f) = BlurFixture::new(false, crate::blur::FixturePolicy::Rendering) else { return };
+        f.radius(18.0);
+        let heading = "Long provider heading ".repeat(4);
+        let note = "Long discovery note ".repeat(20);
+        for target in ["choice", "group", "heading", "note"] {
+            let ctx = crate::fonts::test_context();
+            ctx.global_style_mut(|s| {
+                s.visuals.window_fill = egui::Color32::from_rgba_unmultiplied(40, 60, 80, 180);
+                s.interaction.tooltip_delay = 0.0;
+                s.interaction.show_tooltips_only_when_still = false;
+                s.animation_time = 0.0;
+            });
+            let choices = [
+                SearchChoice { value: "one", label: "One", tip: "First choice detail", group: Some(&heading) },
+                SearchChoice { value: "two", label: "Two", tip: "Second choice detail", group: (target != "heading").then_some("Other") },
+            ];
+            let mut widget = egui::Id::NULL;
+            let mut time = 0.0;
+            let mut frame = |events| {
+                // Native tooltips suppress movement just after a click for 100 ms.
+                // Advance deterministic input time beyond that grace period; never
+                // depend on the machine's speed to make a hover eligible.
+                time += 0.25;
+                crate::scenario::clear_handles();
+                crate::test_support::frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                        events,
+                        time: Some(time),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _blur = f.app.blur.begin(ui.ctx(), true);
+                        ui.set_width(300.0);
+                        crate::ui_kit::scope(ui, |ui| {
+                            let result = crate::ui_kit::search_picker(
+                                ui,
+                                SearchPicker {
+                                    id: "blur_picker",
+                                    handles: "blur:picker",
+                                    current: "One",
+                                    current_value: "one",
+                                    hint: "Search",
+                                    choices: &choices,
+                                    custom: false,
+                                    note: Some(&note),
+                                    open_group: None,
+                                    enabled: true,
+                                },
+                            );
+                            widget = result.response.id;
+                            assert!(result.inner.is_none(), "hovering must not pick a value");
+                        });
+                    },
+                )
+            };
+            frame(vec![]);
+            let at = crate::scenario::handle_at("blur:picker").unwrap();
+            frame(crate::test_support::pointer(at, true));
+            frame(crate::test_support::pointer(at, false));
+            let mut output = frame(vec![]);
+            let at = match target {
+                "choice" => crate::scenario::handle_at("blur:picker:one").unwrap(),
+                "group" => crate::scenario::handle_at(&format!("blur:picker:group:{heading}")).unwrap(),
+                _ => output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text.starts_with(if target == "note" { "Long discovery" } else { "Long provider" }) => {
+                            Some(t.pos + t.galley.rect.center().to_vec2())
+                        }
+                        _ => None,
+                    })
+                    .expect("picker heading or note has visible text"),
+            };
+            for _ in 0..4 {
+                output = frame(vec![egui::Event::PointerMoved(at)]);
+            }
+            let mut leaves = Vec::new();
+            for clipped in &output.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| leaves.push(shape.clone()));
+            }
+            let markers: Vec<_> = leaves
+                .iter()
+                .enumerate()
+                .filter_map(|(i, shape)| match shape {
+                    egui::Shape::Callback(cb) => Some((i, cb.rect)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(markers.len(), 2, "{target}: popup and tooltip both have backing markers");
+            let popup = ctx.read_response(widget.with("popup")).unwrap().rect;
+            assert_eq!(markers[0].1, popup, "the marker covers popup padding and scrollbars");
+            assert!(
+                leaves
+                    .iter()
+                    .skip(markers[0].0 + 1)
+                    .find(|shape| !matches!(shape, egui::Shape::Noop))
+                    .is_some_and(|shape| matches!(shape, egui::Shape::Rect(_))),
+                "backing precedes native popup chrome"
+            );
+            assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("blur_picker").with("search"))), "native search focus survives hover");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_backdrop_passes(before: crate::blur::Counters, after: crate::blur::Counters, steps: usize) {
+        let markers = after.markers_drawn - before.markers_drawn;
+        assert!(markers > 0, "the fixture must paint a visible backing boundary");
+        assert_eq!(after.blur_passes - before.blur_passes, 2 * steps as u64 * markers, "each backing boundary filters the preceding UI");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blur_full_egui_composition() {
+        for srgb in [false, true] {
+            let Some(mut f) = BlurFixture::new(srgb, crate::blur::FixturePolicy::Rendering) else { return };
+            for _ in 0..6 {
+                f.frame();
+            }
+            assert_eq!(f.app.blur.capability(), crate::blur::Capability::Available);
+            let plain = f.pixels(false);
+            let plain_jobs = f.jobs;
+            let original_camera = f.app.cam;
+            let original_background = f.app.preferences.viewport_background;
+            let original_theme = f.app.preferences.theme.clone();
+            let original_dark = f.app.ui.dark;
+            assert_eq!(f.app.blur.counters().textures_created, 0);
+            for dark in [false, true] {
+                f.app.preferences.theme = if dark { "dark" } else { "light" }.into();
+                f.app.ui.dark = dark;
+                f.app.blur.set_surface_alpha(Some(180));
+                f.app.cam = original_camera;
+                f.app.preferences.viewport_background = original_background;
+                f.radius(0.0);
+                for _ in 0..3 {
+                    f.frame();
+                }
+                // The zero reference uses the same camera, view settings and panel alpha.
+                let zero_reference = f.pixels(false);
+                f.frame();
+                assert_eq!(zero_reference, f.pixels(false), "stable zero reference");
+                f.evidence(&format!("blur-{}-0-{}", if dark { "dark" } else { "light" }, if srgb { "srgb" } else { "unorm" }));
+                for radius in [8.0, 18.0, 40.0] {
+                    f.app.cam = original_camera;
+                    f.app.preferences.viewport_background = original_background;
+                    f.radius(radius);
+                    for _ in 0..3 {
+                        f.frame();
+                    }
+                    let before = f.app.blur.counters();
+                    assert_eq!(
+                        crate::prefs::blur_availability(&f.app),
+                        crate::theme_options::Availability::Available,
+                        "positive rendering fixtures must pass the shared app-aware capability policy"
+                    );
+                    assert_eq!(f.app.blur.radius(), radius);
+                    assert!(f.app.blur.painted_frame().is_some(), "guard evidence comes from actual submitted visible marker work");
+                    let source = f.pixels(true);
+                    let resting = f.pixels(false);
+                    f.frame();
+                    let after = f.app.blur.counters();
+                    assert_eq!(before.source_passes, after.source_passes, "resting source");
+                    assert_backdrop_passes(before, after, crate::blur::schedule(radius).unwrap().0);
+                    assert!(after.cache_hits > before.cache_hits);
+                    assert_eq!(f.pixels(true), source);
+                    assert_eq!(f.pixels(false), resting, "resting ordered composition is stable");
+                    // Change panels only: the immutable source must be byte-identical.
+                    f.app.blur.set_surface_alpha(Some(120));
+                    f.frame();
+                    assert_eq!(f.pixels(true), source);
+                    assert_eq!(f.app.blur.counters().source_passes, after.source_passes);
+                    f.app.blur.set_surface_alpha(Some(180));
+                    f.frame();
+                    let positive = f.pixels(false);
+                    let changed_pixels = zero_reference
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(positive.as_chunks::<4>().0.iter())
+                        .filter(|(zero, blurred)| (0..3).any(|channel| zero[channel].abs_diff(blurred[channel]) > 1))
+                        .count();
+                    assert!(changed_pixels > 0, "radius {radius} must change RGB pixels with the same camera, alpha and theme");
+                    let name = format!("blur-{}-{}-{}", if dark { "dark" } else { "light" }, radius as u32, if srgb { "srgb" } else { "unorm" });
+                    f.evidence(&name);
+                    let before = f.app.blur.counters();
+                    f.app.cam.yaw += 0.2;
+                    f.frame();
+                    let after = f.app.blur.counters();
+                    assert_eq!(after.source_passes, before.source_passes + 1);
+                    assert_backdrop_passes(before, after, crate::blur::schedule(radius).unwrap().0);
+                    f.app.cam = original_camera;
+                    f.frame();
+                    f.app.preferences.viewport_background = Some([3, 37, 93]);
+                    let before = f.app.blur.counters();
+                    f.frame();
+                    let after = f.app.blur.counters();
+                    assert_eq!(after.source_passes, before.source_passes + 1, "background invalidation");
+                    assert_eq!(after.textures_created, before.textures_created, "background changes reuse storage");
+                    f.app.preferences.viewport_background = original_background;
+                    f.frame();
+                }
+                let before = f.app.blur.counters();
+                f.app.blur_session.guard.cap = 3; // Explicit deterministic quality input in this GPU fixture.
+                f.frame();
+                let reduced = f.app.blur.counters();
+                assert_eq!(f.app.blur.radius(), 40.0);
+                assert_eq!(reduced.source_passes, before.source_passes + 1, "tier change invalidates the source cache");
+                assert_backdrop_passes(before, reduced, 3);
+                f.frame();
+                let cached = f.app.blur.counters();
+                assert_eq!(cached.source_passes, reduced.source_passes, "reduced tier has its own stable source cache");
+                assert_backdrop_passes(reduced, cached, 3);
+                f.app.blur_session.guard.cap = 5;
+                f.frame();
+                assert_backdrop_passes(cached, f.app.blur.counters(), 5);
+                f.radius(0.0);
+                for _ in 0..2 {
+                    f.frame();
+                }
+                assert_eq!(zero_reference, f.pixels(false), "on -> off preserves the fixed scene and tint");
+            }
+            f.app.blur.set_surface_alpha(None);
+            f.app.cam = original_camera;
+            f.app.preferences.theme = original_theme;
+            f.app.ui.dark = original_dark;
+            // Compare two stable zero frames after resources are dropped.
+            for _ in 0..3 {
+                f.frame();
+            }
+            let zero = f.pixels(false);
+            let before = f.app.blur.counters();
+            for _ in 0..3 {
+                f.frame();
+            }
+            assert_eq!(zero, f.pixels(false));
+            assert_eq!(plain, zero, "on -> off restores the original decoded pixels");
+            assert_eq!(plain_jobs, f.jobs, "plain primitive count is restored");
+            assert_eq!(before.textures_created, f.app.blur.counters().textures_created);
+            assert_eq!(before.markers_emitted, f.app.blur.counters().markers_emitted);
+            assert_eq!(before.source_passes, f.app.blur.counters().source_passes);
+            assert_eq!(f.app.blur.counters().live_bytes, 0);
+            assert!(f.renderer.read().frame_compositor.is_none());
+            assert!(plain.iter().any(|v| *v != 0));
+            assert!(plain_jobs > 0);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blur_steady_frame_benchmark() {
+        let Some(mut f) = BlurFixture::new(false, crate::blur::FixturePolicy::Rendering) else { return };
+        f.app.blur.set_surface_alpha(Some(180));
+        let mut rows = Vec::new();
+        for radius in [0.0, 18.0, 0.0] {
+            f.radius(radius);
+            for _ in 0..6 {
+                f.frame();
+            }
+            let before = f.app.blur.counters();
+            let mut times: Vec<f64> = (0..30).map(|_| f.frame()).collect();
+            times.sort_by(f64::total_cmp);
+            let after = f.app.blur.counters();
+            assert_eq!(after.source_passes, before.source_passes);
+            if radius == 0.0 {
+                assert_eq!(after.blur_passes, before.blur_passes);
+                assert_eq!(after.markers_drawn, before.markers_drawn);
+            } else {
+                assert_backdrop_passes(before, after, crate::blur::schedule(radius).unwrap().0);
+                assert_eq!(after.cache_hits - before.cache_hits, 30, "all resting sources are cached");
+            }
+            assert_eq!(after.textures_created, before.textures_created);
+            assert_eq!(after.buffers_created, before.buffers_created);
+            assert_eq!(after.bind_groups_created, before.bind_groups_created);
+            assert_eq!(after.pipelines_created, before.pipelines_created);
+            rows.push(serde_json::json!({"radius_px":radius, "samples":times.len(), "min_ms":times[0],
+                "median_ms":(times[14] + times[15]) / 2.0, "max_ms":times[29], "before":before, "after":after}));
+        }
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_BLUR_EVIDENCE") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(std::path::PathBuf::from(dir).join("fixture-frame-timings.json"), serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+        }
+        eprintln!("full egui UI/encode/GPU-completion milliseconds: {rows:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blur_suspend_releases_targets() {
+        let Some(mut f) = BlurFixture::new(false, crate::blur::FixturePolicy::Rendering) else { return };
+        f.app.blur.set_surface_alpha(Some(180));
+        f.radius(18.0);
+        for _ in 0..3 {
+            f.frame();
+        }
+        assert!(f.app.blur.counters().live_textures > 0);
+        f.renderer.read().frame_compositor.as_ref().unwrap().suspend();
+        assert_eq!(f.app.blur.counters().live_bytes, 0);
+        f.frame();
+        assert!(f.app.blur.counters().live_textures > 0);
+        f.radius(0.0);
+        assert_eq!(f.app.blur.counters().live_textures, 0);
+        assert_eq!(f.app.blur.counters().live_bind_groups, 0);
+        assert_eq!(f.app.blur.counters().live_pipelines, 0);
+        assert_eq!(f.app.blur.counters().live_buffers, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blur_late_layer_transform_moves_source_and_invalidates_cache() {
+        let Some(mut f) = BlurFixture::new(false, crate::blur::FixturePolicy::Rendering) else { return };
+        f.radius(18.0);
+        f.app.blur.set_surface_alpha(Some(180));
+        for _ in 0..6 {
+            f.frame();
+        }
+        let local = f.app.blur.source_geometry().unwrap();
+        let before = f.app.blur.counters();
+        let original = f.pixels(true);
+        let x = (local[2].right() - 4.0).clamp(0.0, (f.size[0] - 1) as f32) as usize;
+        let y = local[2].center().y.clamp(0.0, (f.size[1] - 1) as f32) as usize;
+        let offset = (y * f.size[0] as usize + x) * 4;
+        let outside = solidcraft_theme::Tokens::get().app_bar.to_array();
+        assert_ne!(&original[offset..offset + 4], &outside, "probe starts in the viewport background");
+        // Same local geometry/camera; applied after app.ui has emitted the callback.
+        let transform = egui::emath::TSTransform { translation: egui::vec2(-23.0, 17.0), scaling: 0.75 };
+        f.root_transform = transform;
+        f.frame();
+        assert_eq!(f.app.blur.source_geometry().unwrap(), local.map(|r| transform.mul_rect(r)), "viewport, clip and background all transform once");
+        let after = f.app.blur.counters();
+        assert_eq!(after.source_passes, before.source_passes + 1);
+        assert_backdrop_passes(before, after, 3);
+        assert_eq!(after.textures_created, before.textures_created, "placement changes reuse storage");
+        assert_eq!(&f.pixels(true)[offset..offset + 4], &outside, "old location is outside the transformed clip");
+        f.frame();
+        assert_eq!(f.app.blur.counters().source_passes, after.source_passes, "unchanged transformed placement is cached");
+        assert_backdrop_passes(after, f.app.blur.counters(), 3);
+        // A forced miss must still paint at the transformed location, not merely hash it.
+        f.app.cam.yaw += 0.1;
+        f.frame();
+        assert_eq!(f.app.blur.counters().source_passes, after.source_passes + 1);
+        assert_eq!(&f.pixels(true)[offset..offset + 4], &outside);
+    }
+
+    /// Bodies are drawn from their plans on the GPU from the frame the evaluation shader has
+    /// compiled, and built on the CPU until then (#4860).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plans_are_drawn_on_the_gpu_once_the_evaluation_has_compiled() {
+        let Ok(tess) = solidcraft_gpu::env::headless_tessellation() else {
+            eprintln!("skipped: no GPU adapter that builds the evaluation");
+            return;
+        };
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu =
+            Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false });
+        let ready = solidcraft_viewport_egui::TessReady::default();
+        app.viewport.tess_ready = Some(ready.clone());
+        super::tick_tessellation(&mut app);
+        assert!(app.viewport.gpu.is_some_and(|g| !g.tess), "still compiling: built on the CPU");
+        assert!(ready.set(tess).is_ok());
+        super::tick_tessellation(&mut app);
+        assert!(app.viewport.gpu.is_some_and(|g| g.tess), "compiled: drawn from plans");
+        assert!(app.viewport.tess_ready.is_none());
     }
 
     /// The offscreen tests start the backends the app would: on Windows without `WGPU_BACKEND`
@@ -1631,127 +1623,163 @@ mod tests {
             assert!(chosen.contains(used), "the offscreen device runs on {used:?}, not on {chosen:?}");
         }
     }
-
-    /// The viewport shader parses and validates (a bad shader would only fail at run time).
+    /// `SOLIDCRAFT_GPU` picks the offscreen tests' adapter as it picks headless pictures' (#9040):
+    /// `software` never a hardware GPU (it did, and the tests crashed one), `hardware` never a
+    /// software rasterizer, `cpu` none. A tier without an adapter here is skipped. Only adapters
+    /// are picked: no device is opened.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn shader_is_valid() {
-        let module = naga::front::wgsl::parse_str(super::SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
+    fn offscreen_tests_pick_their_adapter_by_the_gpu_policy() {
+        use solidcraft_viewport_gpu::select::Policy;
+        let _one_at_a_time = super::offscreen_starting();
+        assert!(super::offscreen_adapter(Policy::Cpu).is_none(), "cpu opens no adapter");
+        for (policy, software) in [(Policy::Software, true), (Policy::Hardware, false)] {
+            match super::offscreen_adapter(policy) {
+                Some(adapter) => {
+                    let info = adapter.get_info();
+                    assert_eq!(
+                        info.device_type == egui_wgpu::wgpu::DeviceType::Cpu,
+                        software,
+                        "{policy:?} picked {} ({:?})",
+                        info.name,
+                        info.device_type
+                    );
+                }
+                None => eprintln!("skipping {policy:?}: no adapter of that tier"),
+            }
+        }
     }
 
-    /// Derivatives and implicit-lod sampling run only in uniform control flow: browsers' WGSL
-    /// compilers (Tint) reject them after a branch, and the whole viewport shader then fails,
-    /// a black screen on the web (naga accepts it). Every fragment entry point makes such calls
-    /// (directly or through a helper) before its first branch or return.
+    /// A device the driver loses (#4172): its lost callback marks it, the painter's probe sees it
+    /// before the next frame's uploads, those uploads no longer reach the device (they panicked
+    /// inside wgpu when they were the first to meet the loss), and pictures (thumbnails of saves)
+    /// come from the CPU rasterizer. `destroy` loses the device as a driver reset does; wgpu calls
+    /// the lost callback of a destroyed device once it has polled.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn derivatives_only_in_uniform_control_flow() {
-        // Without comments (their words are not code).
-        let src: String = super::SHADER.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
-        let src = src.as_str();
-        let derivs = ["dpdx(", "dpdy(", "fwidth(", "textureSample("];
-        // Functions: name -> body.
-        let mut fns: Vec<(String, String, bool)> = Vec::new();
-        let mut rest = src;
-        let mut fragment = false;
-        while let Some(at) = rest.find("fn ") {
-            let before = &rest[..at];
-            if before.contains("@fragment") {
-                fragment = true;
-            }
-            let Some(open) = rest[at..].find('{') else { break };
-            let name = rest[at + 3..].split('(').next().unwrap_or("").trim().to_string();
-            let start = at + open;
-            let mut depth = 0;
-            let mut end = start;
-            for (k, ch) in rest[start..].char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = start + k;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            fns.push((name, rest[start..=end].to_string(), fragment));
-            fragment = false;
-            rest = &rest[end + 1..];
+    fn a_lost_device_stops_drawing_and_pictures_fall_back_to_the_cpu() {
+        use egui_wgpu::wgpu;
+        let Some((adapter, device, queue)) = super::offscreen_own_device() else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let lost = egui_wgpu::DeviceLost::watch(&device);
+        let capturer = solidcraft_viewport_gpu::capture::Capturer::new(&adapter, device.clone(), queue.clone()).unwrap().watching(lost.flag());
+        let (scene, cam) = (solidcraft_viewport::Scene::default(), solidcraft_viewport::Camera::default());
+        assert_ne!(super::picture(&capturer, &scene, &cam, 16, 16).unwrap().renderer, "cpu");
+        assert!(!lost.probe(&device, &queue), "a working device isn't lost");
+
+        // egui's renderer is made with the window, before any loss (made on a lost device, its
+        // uniform buffer's `create_buffer_init` panics).
+        let mut renderer = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
+
+        device.destroy();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(lost.is_lost() && lost.probe(&device, &queue), "the lost callback marked the device");
+        assert!(lost.reason().is_some_and(|r| r.starts_with("Destroyed")), "{:?}", lost.reason());
+
+        // The next frame's uploads, as the painter would make them were it not skipping: wgpu
+        // knows the device is lost, so they fail quietly instead of panicking.
+        let image = egui::ImageData::Color(std::sync::Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::WHITE)));
+        let delta = egui::epaint::ImageDelta::full(image, egui::TextureOptions::LINEAR);
+        renderer.update_texture(&device, &queue, egui::TextureId::Managed(0), &delta);
+
+        // A save's thumbnail still comes: from the CPU rasterizer.
+        let picture = super::picture(&capturer, &scene, &cam, 16, 16).unwrap();
+        assert_eq!((picture.renderer, picture.rgba.len()), ("cpu", 16 * 16 * 4));
+    }
+
+    /// The probe runs before every frame's uploads, so on a working device it must cost nothing
+    /// visible: no error for any scope or handler, and the uploads after it go through. On a
+    /// reset D3D12 device an empty submission went through and the upload after it panicked
+    /// inside wgpu (#6528); the probe now opens a command list, the driver call that upload's
+    /// queue write would make first. A driver reset can't be made here: `destroy` loses the
+    /// device in wgpu itself, before any driver call.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_lost_device_probe_is_clean_on_a_working_device() {
+        use egui_wgpu::wgpu;
+        let Some((adapter, device, queue)) = super::offscreen_own_device() else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let lost = egui_wgpu::DeviceLost::watch(&device);
+        let capturer = solidcraft_viewport_gpu::capture::Capturer::new(&adapter, device.clone(), queue.clone()).unwrap().watching(lost.flag());
+        let mut renderer = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
+        let image = egui::ImageData::Color(std::sync::Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::WHITE)));
+        let delta = egui::epaint::ImageDelta::full(image, egui::TextureOptions::LINEAR);
+        let (scene, cam) = (solidcraft_viewport::Scene::default(), solidcraft_viewport::Camera::default());
+        for frame in 0..3 {
+            // As the painter: the probe, then the frame's first queue write.
+            let (was_lost, error) = egui_wgpu::capture_errors(&device, || {
+                let was_lost = lost.probe(&device, &queue);
+                renderer.update_texture(&device, &queue, egui::TextureId::Managed(0), &delta);
+                was_lost
+            });
+            assert!(!was_lost && error.is_none(), "frame {frame}: lost {was_lost}, {error:?}");
+            // A save's thumbnail, which probes too, still comes from the GPU.
+            assert_ne!(super::picture(&capturer, &scene, &cam, 16, 16).unwrap().renderer, "cpu");
         }
-        // Helpers that take derivatives (directly or through another helper).
-        let mut uses: Vec<String> = Vec::new();
-        for _ in 0..8 {
-            for (n, body, _) in &fns {
-                if !uses.contains(n) && (derivs.iter().any(|d| body.contains(d)) || uses.iter().any(|u| body.contains(&format!("{u}(")))) {
-                    uses.push(n.clone());
-                }
-            }
-        }
-        for (n, body, frag) in &fns {
-            let calls: Vec<usize> = derivs
-                .iter()
-                .map(|d| d.to_string())
-                .chain(uses.iter().map(|u| format!("{u}(")))
-                .flat_map(|c| body.match_indices(&c).map(|(i, _)| i).collect::<Vec<_>>())
-                .collect();
-            if calls.is_empty() {
-                continue;
-            }
-            if !*frag {
-                // A helper: its own derivatives must come before any branch or return in it.
-                let first = ["if (", "return", "discard"].iter().filter_map(|k| body.find(k)).min().unwrap_or(usize::MAX);
-                for d in derivs {
-                    if let Some(i) = body.find(d) {
-                        assert!(i < first, "{n}: {d} after a branch");
-                    }
-                }
-                continue;
-            }
-            let first = ["if (", "return", "discard"].iter().filter_map(|k| body.find(k)).min().unwrap_or(usize::MAX);
-            for c in calls {
-                assert!(c < first, "fragment {n}: a derivative after a branch or return: {}", &body[c..(c + 40).min(body.len())]);
-            }
-        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(!lost.is_lost() && lost.reason().is_none(), "{:?}", lost.reason());
+    }
+
+    /// A driver reset that lands after the frame's probe is met by a queue write (or the present),
+    /// which panics inside wgpu (#10240). The painter survives that panic once the device turns
+    /// out lost, and draws nothing more; on a working device a panic is a bug and carries on. A
+    /// driver reset can't be made here: `destroy` loses the device in wgpu itself, so the probe
+    /// after the panic finds it already marked.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_frame_that_meets_a_lost_device_is_survived() {
+        use egui_wgpu::wgpu;
+        let Some((_, device, queue)) = super::offscreen_own_device() else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let lost = egui_wgpu::DeviceLost::watch(&device);
+        let met = || -> f32 { std::panic::panic_any(String::from("called `Result::unwrap()` on an `Err` value: Lost")) };
+        assert_eq!(lost.survive(&device, &queue, || 0.5), Some(0.5));
+        let bug = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lost.survive(&device, &queue, met)));
+        assert!(bug.is_err(), "a panic on a working device carries on");
+        assert!(!lost.is_lost());
+
+        device.destroy();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(lost.survive(&device, &queue, met), None, "the frame's panic was the loss");
+        assert!(lost.is_lost());
     }
 }
 
 #[cfg(test)]
-mod glass_tests {
-    use super::*;
+mod background_picture_tests {
+    use egui::{Rect, pos2, vec2};
 
-    /// A large import's triangles once went into one buffer past the device's limit (524 MB
-    /// against 256 MB) and the app crashed (#883): they are split into whole triangles.
+    /// A window as wide as the picture shows all of it; a narrower one keeps its middle, at scale.
     #[test]
-    fn large_scenes_are_split_into_buffers_within_the_device_limit() {
-        let limit = 256u64 << 20;
-        for stride in [TRI_SIZE, LINE_SIZE, 4] {
-            let chunk = buffer_chunk(stride, limit);
-            assert!(chunk as u64 <= limit && chunk > limit as usize / 2);
-            assert_eq!(chunk % (stride * 3), 0, "whole triangles");
-            assert_eq!(chunk % (stride * 2), 0, "whole line pairs");
-        }
-        let scene = 524_434_680usize;
-        assert_eq!(scene.div_ceil(buffer_chunk(TRI_SIZE, limit)), 2);
-        assert!(buffer_chunk(TRI_SIZE, 1) >= TRI_SIZE * 6, "a tiny limit still holds one unit");
+    fn a_picture_covers_the_window_from_its_centre() {
+        let image = vec2(5120.0, 1440.0);
+        let wide = Rect::from_min_size(pos2(0.0, 0.0), image);
+        let all = super::background_uv(image, wide, wide);
+        assert!(all.min.distance(pos2(0.0, 0.0)) < 1e-4 && all.max.distance(pos2(1.0, 1.0)) < 1e-4, "{all:?}");
+        let small = Rect::from_min_size(pos2(0.0, 0.0), vec2(2560.0, 1440.0));
+        let middle = super::background_uv(image, small, small);
+        assert!(middle.min.distance(pos2(0.25, 0.0)) < 1e-4 && middle.max.distance(pos2(0.75, 1.0)) < 1e-4, "{middle:?}");
+        // The view inside the window shows its own part, so the panels don't move the picture.
+        let view = Rect::from_min_size(pos2(1280.0, 0.0), vec2(1280.0, 720.0));
+        let part = super::background_uv(image, view, small);
+        assert!(part.min.distance(pos2(0.5, 0.0)) < 1e-4 && part.max.distance(pos2(0.75, 0.5)) < 1e-4, "{part:?}");
+        // A tall window keeps the picture's middle the other way.
+        let tall = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 1000.0));
+        let side = super::background_uv(vec2(100.0, 100.0), tall, tall);
+        assert!(side.min.distance(pos2(0.25, 0.0)) < 1e-4 && side.max.distance(pos2(0.75, 1.0)) < 1e-4, "{side:?}");
     }
 
     #[test]
-    fn glass_is_drawn_far_to_near() {
-        // Two triangles at z = 5 and z = -5, given near first; looking down from +Z.
-        let mut sc = GpuScene::default();
-        for z in [5.0f32, -5.0] {
-            for p in [[0.0, 0.0, z], [1.0, 0.0, z], [0.0, 1.0, z]] {
-                sc.glass_tri(p, [0.0, 0.0, 1.0], [255, 0, 0, 100]);
-            }
-        }
-        let sorted = sort_back_to_front(&sc.glass, [0.0, 0.0, 1.0]);
-        let z0 = f32::from_le_bytes(sorted[8..12].try_into().unwrap());
-        assert_eq!(z0, -5.0, "the far triangle first");
-        assert_eq!(sorted.len(), sc.glass.len());
-        // Seen from below, the order flips.
-        let sorted = sort_back_to_front(&sc.glass, [0.0, 0.0, -1.0]);
-        assert_eq!(f32::from_le_bytes(sorted[8..12].try_into().unwrap()), 5.0);
+    fn a_big_picture_is_scaled_to_the_limit_and_junk_says_so() {
+        assert!(super::decode_background(b"not a picture", 8192).is_err());
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(40, 20).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        assert_eq!(super::decode_background(png.get_ref(), 10).unwrap().size, [10, 5]);
     }
 }

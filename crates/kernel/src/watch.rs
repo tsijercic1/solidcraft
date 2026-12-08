@@ -34,8 +34,13 @@ pub fn watching<R>(watch: Arc<dyn Watch>, f: impl FnOnce() -> R) -> R {
 }
 
 /// The watch over this thread's work, to hand to the worker threads it starts.
-pub(crate) fn current() -> Option<Arc<dyn Watch>> {
+pub fn current() -> Option<Arc<dyn Watch>> {
     CURRENT.with(|c| c.borrow().clone())
+}
+
+/// Whether the watch over this thread's work asked it to stop.
+pub(crate) fn cancelled() -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|w| w.cancelled()))
 }
 
 /// The error long work returns when its watch cancelled it.

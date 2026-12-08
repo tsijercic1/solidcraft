@@ -3,11 +3,13 @@
 //! profiles are; toolpaths are never stored, so they follow the design.
 
 use serde_json::{Value, json};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_cam::{self as cam, ContourParams, Cut, DrillParams, Feeds, Heights, PocketParams, Post, Side, Tool, ToolKind, Toolpath};
+use solidcraft_doc::Expr;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::manufacture::{Anchor, BoxOf, CamGeometry, CamOperation, CamOperationKind, FaceRef, Setup, SetupOrigin, StockDef};
 use solidcraft_doc::sketch::{LinkGeom, LinkKind};
-use solidcraft_geom::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, expr, num, req_expr, str_, vec3};
@@ -112,8 +114,8 @@ fn cam_error(e: cam::CamError) -> EngineError {
 }
 
 /// A length as an expression, to the nanometre (so 6 × 0.4 reads `2.4 mm`).
-fn mm(v: f64) -> String {
-    format!("{} mm", (v * 1e6).round() / 1e6)
+fn mm(v: f64) -> Expr {
+    Expr::new(format!("{} mm", (v * 1e6).round() / 1e6))
 }
 
 fn length(s: &Session, cmd: &str, key: &str, e: &str) -> Result<f64> {
@@ -556,9 +558,9 @@ fn stock_param(s: &Session, v: &Value, was: &StockDef, cmd: &str) -> Result<Stoc
     if !v.is_object() {
         return Err(bad(cmd, "`stock` must be {side?, top?, bottom?}: lengths added to the box around the bodies"));
     }
-    let offset = |k: &str, was: &str| -> Result<String> {
+    let offset = |k: &str, was: &Expr| -> Result<Expr> {
         match v.get(k) {
-            None => Ok(was.to_string()),
+            None => Ok(was.clone()),
             Some(_) => {
                 let e = req_expr(cmd, v, k)?;
                 let d = length(s, cmd, k, &e)?;
@@ -865,7 +867,7 @@ fn build_in(s: &Session, at: &Resolved, op: &CamOperation) -> Result<Toolpath> {
         (CamOperationKind::Face { .. }, Some((_, hi))) if matches!(op.geometry, CamGeometry::Stock | CamGeometry::Part) => (Some(g.z), Some(hi)),
         _ => (Some(g.z), None),
     };
-    let height = |what: &str, given: &Option<String>, auto: Option<f64>| match given {
+    let height = |what: &str, given: &Option<Expr>, auto: Option<f64>| match given {
         Some(e) => len(what, e),
         None => auto.ok_or_else(|| fail(format!("`{what}` is required"))),
     };
@@ -1055,11 +1057,11 @@ fn add_op(s: &mut Session, p: &Value, cmd: &str, label: &str, kind: impl FnOnce(
     Ok(out)
 }
 
-fn ramp_angle(p: &Value) -> String {
+fn ramp_angle(p: &Value) -> Expr {
     expr(p, "ramp_angle").unwrap_or_else(|| "3 deg".into())
 }
 
-fn stock_to_leave(p: &Value) -> String {
+fn stock_to_leave(p: &Value) -> Expr {
     expr(p, "stock_to_leave").unwrap_or_else(|| mm(0.0))
 }
 
@@ -1088,7 +1090,7 @@ fn limit_param(p: &Value, cmd: &str) -> Result<bool> {
 }
 
 /// How far inside or over its boundary a facing operation cuts: a length of 0 or more.
-fn margin_param(s: &Session, p: &Value, cmd: &str) -> Result<String> {
+fn margin_param(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
     let e = req_expr(cmd, p, "margin")?;
     if length(s, cmd, "margin", &e)? >= 0.0 { Ok(e) } else { Err(bad(cmd, "`margin` must be 0 or more")) }
 }
@@ -1155,14 +1157,14 @@ fn op_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let positive = |k: &str| num(p, k).filter(|v| *v > 0.0 && *v <= 1.0e6).ok_or_else(|| bad(cmd, format!("`{k}` must be above 0")));
     let has = |k: &str| p.get(k).is_some();
     // An expression checked now, so that a bad one names its input.
-    let checked = |k: &str, kind: Kind| -> Result<String> {
+    let checked = |k: &str, kind: Kind| -> Result<Expr> {
         let e = req_expr(cmd, p, k)?;
         s.doc.eval(&e, kind).map_err(|err| bad(cmd, format!("{k}: {err}")))?;
         Ok(e)
     };
     // `null` puts an optional expression back to automatic.
     let optional =
-        |k: &str| -> Result<Option<String>> { if p.get(k).is_some_and(Value::is_null) { Ok(None) } else { checked(k, Kind::Length).map(Some) } };
+        |k: &str| -> Result<Option<Expr>> { if p.get(k).is_some_and(Value::is_null) { Ok(None) } else { checked(k, Kind::Length).map(Some) } };
     if let Some(n) = name_param(p, cmd)? {
         if setup.operations.iter().enumerate().any(|(i, o)| i != oi && o.name.eq_ignore_ascii_case(&n)) {
             return Err(bad(cmd, format!("the setup already has an operation `{n}`")));

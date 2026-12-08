@@ -2,6 +2,7 @@
 //! area times its height).
 
 use serde_json::{Value, json};
+use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -170,5 +171,216 @@ fn hostile_thin_params_never_panic() {
                 panic!("{id} {p}: {msg}");
             }
         }
+    }
+}
+
+// #1519: sketches on a thin extrude's caps. A thin wall's caps are bounded by offset curves the
+// sketch doesn't have, so they are certified by the curves the wall follows: the signature the
+// solid caps had when the wall follows the whole profile.
+
+fn attachment(s: &Session, sketch: &str) -> solidcraft_doc::FaceAttachmentStatus {
+    let id = s.doc.find_feature(sketch).map(|f| f.id).unwrap_or_default();
+    s.placed_document().sketch_face_attachment(id, &s.model)
+}
+
+fn attached(s: &Session, sketch: &str) -> (solidcore_record::Plane, Option<solidcraft_doc::config::FaceCertificate>) {
+    match attachment(s, sketch) {
+        solidcraft_doc::FaceAttachmentStatus::Healthy { plane, target, .. } => (plane, target.certificate),
+        other => panic!("{sketch}: {other:?}"),
+    }
+}
+
+fn same_plane(a: &solidcore_record::Plane, b: &solidcore_record::Plane) {
+    let near = |p: solidcore_record::Vec3, q: solidcore_record::Vec3| (p - q).len() < 1e-9;
+    assert!(near(a.origin, b.origin) && near(a.x, b.x) && near(a.y, b.y), "{a:?} != {b:?}");
+}
+
+fn sketch_on(s: &mut Session, at: [f64; 3], name: &str) {
+    run(s, "sketch.create", json!({"plane": {"face": at}, "name": name}));
+    run(s, "sketch.finish", json!({}));
+}
+
+fn is_extrude_cap(certificate: &Option<solidcraft_doc::config::FaceCertificate>) -> bool {
+    matches!(certificate, Some(solidcraft_doc::config::FaceCertificate::ExtrudeCap { .. }))
+}
+
+#[test]
+fn sketches_on_a_solid_extrudes_caps_keep_their_faces_when_it_is_made_thin_and_solid_again() {
+    for side in ["center", "inside", "outside"] {
+        let mut s = Session::default();
+        let sides = rectangle(&mut s);
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "name": "Wall"}));
+        // On the rim of the wall whichever side it lies on (the rectangle starts at (5, 5)).
+        sketch_on(&mut s, [5.5, 5.5, 10.0], "Top");
+        sketch_on(&mut s, [5.5, 5.5, 0.0], "Bottom");
+        let (top, _) = attached(&s, "Top");
+        let (bottom, _) = attached(&s, "Bottom");
+        run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"thin": {"curves": sides, "thickness": "1", "side": side}}}));
+        no_errors(&s, side);
+        let (thin_top, certificate) = attached(&s, "Top");
+        assert!(is_extrude_cap(&certificate), "{side}: {certificate:?}");
+        same_plane(&thin_top, &top);
+        same_plane(&attached(&s, "Bottom").0, &bottom);
+        // The sketch follows the thin wall's height, and keeps its face through a save.
+        run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"extent": {"distance": "25"}}}));
+        assert!((attached(&s, "Top").0.origin.z - 25.0).abs() < 1e-9, "{side}");
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        no_errors(&reopened, side);
+        assert!((attached(&reopened, "Top").0.origin.z - 25.0).abs() < 1e-9, "{side}");
+        // And solid again.
+        run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"thin": null, "extent": {"distance": "10"}}}));
+        no_errors(&s, side);
+        same_plane(&attached(&s, "Top").0, &top);
+        same_plane(&attached(&s, "Bottom").0, &bottom);
+    }
+}
+
+#[test]
+fn a_sketch_on_a_thin_cap_is_certified_and_keeps_its_face_when_the_extrude_is_made_solid() {
+    let mut s = Session::default();
+    rectangle(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "side": "inside", "distance": 10, "name": "Wall"}));
+    sketch_on(&mut s, [6.0, 6.0, 10.0], "Top");
+    let (top, certificate) = attached(&s, "Top");
+    assert!(is_extrude_cap(&certificate), "{certificate:?}");
+    run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"thin": null}}));
+    no_errors(&s, "solid");
+    same_plane(&attached(&s, "Top").0, &top);
+}
+
+#[test]
+fn a_thin_wall_along_part_of_the_profile_does_not_take_over_its_cap() {
+    // A wall along two sides is another wall than the rectangle's: the sketch reports its lost
+    // face instead of moving onto the new one.
+    let mut s = Session::default();
+    let sides = rectangle(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "name": "Wall"}));
+    sketch_on(&mut s, [6.0, 6.0, 10.0], "Top");
+    let _ = s.execute("timeline.edit", &json!({"feature": "Wall", "set": {"thin": {"curves": [&sides[0], &sides[1]], "thickness": "2"}}}));
+    assert!(matches!(attachment(&s, "Top"), solidcraft_doc::FaceAttachmentStatus::Lost { .. }), "{:?}", attachment(&s, "Top"));
+}
+
+#[test]
+fn the_caps_of_walls_apart_attach_by_their_history_names() {
+    // Two rectangles make two walls: their caps aren't certified (one signature would name
+    // both), so a sketch on one attaches by its exact history name, as before.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 1, "side": "inside", "distance": 5}));
+    sketch_on(&mut s, [0.5, 0.5, 5.0], "Top");
+    let (_, certificate) = attached(&s, "Top");
+    assert!(matches!(certificate, Some(solidcraft_doc::config::FaceCertificate::Lineage)), "{certificate:?}");
+}
+
+fn no_errors(s: &Session, context: &str) {
+    assert!(
+        s.model.results.iter().all(|r| r.error.is_none()),
+        "{context}: {:?}",
+        s.model.results.iter().filter_map(|r| r.error.as_ref()).collect::<Vec<_>>()
+    );
+}
+
+/// How far a face's plane lies from the origin along its own normal.
+fn plane_offset(plane: &solidcore_record::Plane) -> f64 {
+    plane.normal().dot(plane.origin)
+}
+
+#[test]
+fn the_walls_of_an_open_thin_extrude_take_sketches_that_follow_their_thickness() {
+    // Three lines make an open wall; its sides lie off the sketch lines (a hair either side of
+    // each), so no sketch curve is under them. Each side still has a name its history can tell
+    // apart, so a sketch on it attaches and follows the wall when the thickness changes.
+    for side in ["center", "inside", "outside"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        let lines = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let curves = lines["created"]["curves"].clone();
+        let thin = |t: &str| json!({"feature": "Wall", "set": {"thin": {"curves": curves, "thickness": t, "side": side}}});
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Outline", "thin": true, "curves": curves, "thickness": "2", "side": side, "distance": 20, "name": "Wall"}),
+        );
+        no_errors(&s, side);
+        let picks = flat_side_faces(&s);
+        assert!(picks.len() >= 6, "{side}: {picks:?}");
+        let mut moved_by_one = 0;
+        for (k, (label, at)) in picks.iter().enumerate() {
+            let name = format!("S{k}");
+            let mut t = s.scratch();
+            sketch_on(&mut t, *at, &name);
+            let (plane, _) = attached(&t, &name);
+            // Twice as thick, then back: the sketch stays on its face.
+            run(&mut t, "timeline.edit", thin("4"));
+            no_errors(&t, &format!("{side} {label}"));
+            let (thick, _) = attached(&t, &name);
+            if side == "center" {
+                // A side of a centred wall is half the thickness off its line: 1 -> 2 mm. The
+                // wall's two ends stay where they are.
+                let moved = (plane_offset(&thick).abs() - plane_offset(&plane).abs()).abs();
+                assert!(moved < 1e-6 || (moved - 1.0).abs() < 1e-6, "{label}: moved {moved}");
+                moved_by_one += usize::from(moved > 0.5);
+            }
+            let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&t.doc.to_json()).unwrap().into(), ..Session::default() };
+            reopened.refresh();
+            no_errors(&reopened, side);
+            same_plane(&attached(&reopened, &name).0, &thick);
+        }
+        if side == "center" {
+            assert_eq!(moved_by_one, 6, "two sides of each of the three lines move with the thickness");
+        }
+    }
+}
+
+/// A point inside each flat, vertical face of the first body: (what it is, point).
+fn flat_side_faces(s: &Session) -> Vec<(String, [f64; 3])> {
+    let world = s.world_state().unwrap();
+    let mut out = Vec::new();
+    let Some(body) = world.bodies.first() else { return out };
+    let mesh = body.mesh();
+    let mut best: std::collections::BTreeMap<usize, (solidcore_record::Vec3, f64)> = std::collections::BTreeMap::new();
+    for (triangle, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        if let Some([a, b, c]) = mesh.tri(triangle) {
+            let area = (b - a).cross(c - a).len();
+            let entry = best.entry(*face as usize).or_insert(((a + b + c) * (1. / 3.), -1.));
+            if area > entry.1 {
+                *entry = ((a + b + c) * (1. / 3.), area);
+            }
+        }
+    }
+    for (index, (point, _)) in best {
+        if let Some(plane) = body.body.planar_face(index)
+            && plane.normal().z.abs() < 1e-6
+        {
+            out.push((format!("face {index} normal {:?}", plane.normal()), [point.x, point.y, point.z]));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_round_sides_of_a_thin_ring_are_named_by_the_circle_they_run_beside() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 5, "name": "Ring"}));
+    let world = s.world_state().unwrap();
+    let names = solidcraft_doc::naming::face_names(world.bodies.first().unwrap());
+    // Each round side is one cylinder, closed along its seam, so its name needs no number.
+    let walls: Vec<_> = names.iter().filter(|name| name.contains(":wall:")).collect();
+    assert_eq!(walls.len(), 2, "{names:?}");
+    // The wall is 2 thick about the circle (radius 9 to 11). The circle runs counter-clockwise,
+    // so its left is the inner side; each name is found again at a point on its own wall.
+    for (side, radius) in [("left", 9.0), ("right", 11.0)] {
+        let name = format!("F2:wall:c1:{side}");
+        assert!(walls.contains(&&name), "{walls:?}");
+        let at = solidcore_record::Vec3::new(0.0, radius, 2.5);
+        assert_eq!(solidcraft_doc::naming::face_names_at(&s.model.state(), &[at]), vec![name.clone()]);
     }
 }

@@ -4,13 +4,15 @@
 //! round steps at the current zoom, angles to 5°; hold Alt or Ctrl for a free drag), so the caller
 //! adds it to the values it had when the drag started.
 
+use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, vec2};
-use solidcraft_engine::geom::Vec3;
+use solidcore_record::Vec3;
+use solidcraft_engine::geom::Ring;
 
-use crate::theme::Tokens;
 use crate::viewport::{Proj, projected_polygon};
+use solidcraft_theme::Tokens;
 
 /// A part of the triad.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +72,9 @@ const DIRS: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 /// Arrow length on screen (px).
 pub const LEN_PX: f64 = 110.0;
 
+/// How near a handle a press still takes it (px): the widest, the centre ball.
+pub const HIT_TOLERANCE: f32 = 9.0;
+
 thread_local! {
     /// The last triad drawn: centre and arrow length in mm (for scenarios and tests).
     static LAST: RefCell<Option<(Vec3, f64)>> = const { RefCell::new(None) };
@@ -121,13 +126,12 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (a + ab * t).distance(p)
 }
 
-fn in_quad(p: Pos2, q: &[Pos2]) -> bool {
+fn in_quad(p: Pos2, q: &Ring<Pos2>) -> bool {
     if q.len() < 3 {
         return false;
     }
     let mut sign = 0.0f32;
-    for i in 0..q.len() {
-        let (a, b) = (q[i], q[(i + 1) % q.len()]);
+    for (&a, &b) in q.edges() {
         let c = (b - a).x * (p - a).y - (b - a).y * (p - a).x;
         if c.abs() < 1e-6 {
             continue;
@@ -142,7 +146,7 @@ fn in_quad(p: Pos2, q: &[Pos2]) -> bool {
 }
 
 /// Where the view ray through `pos` meets the plane through `o` with normal `n`.
-fn on_plane(proj: &Proj, pos: Pos2, o: Vec3, n: Vec3) -> Option<Vec3> {
+pub(crate) fn on_plane(proj: &Proj, pos: Pos2, o: Vec3, n: Vec3) -> Option<Vec3> {
     let (ro, rd) = proj.ray(pos);
     let den = rd.dot(n);
     if den.abs() < 1e-9 {
@@ -166,7 +170,7 @@ fn along(proj: &Proj, pos: Pos2, o: Vec3, d: Vec3) -> Option<f64> {
 /// The triad's shapes: (handle, screen polygon or polyline, is it a filled area).
 struct Shapes {
     arrows: Vec<(usize, Pos2, Pos2)>,
-    planes: Vec<(usize, Vec<Pos2>)>,
+    planes: Vec<(usize, Ring<Pos2>)>,
     rings: Vec<(usize, Vec<Pos2>)>,
     ball: Pos2,
 }
@@ -183,7 +187,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
         }
         for i in 0..3 {
             let (e1, e2) = ring_basis(i);
-            let q: Vec<Pos2> = [(0.25, 0.25), (0.45, 0.25), (0.45, 0.45), (0.25, 0.45)]
+            let q: Ring<Pos2> = [(0.25, 0.25), (0.45, 0.25), (0.45, 0.45), (0.25, 0.45)]
                 .iter()
                 .filter_map(|(a, b)| proj.to_screen(c + e1 * (a * l) + e2 * (b * l)))
                 .collect();
@@ -208,7 +212,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
 }
 
 fn hit(s: &Shapes, p: Pos2) -> Option<Handle> {
-    if s.ball.distance(p) < 9.0 {
+    if s.ball.distance(p) < HIT_TOLERANCE {
         return Some(Handle::Ball);
     }
     if let Some((i, ..)) = s.arrows.iter().find(|(_, a, b)| seg_dist(p, *a, *b) < 6.0) {
@@ -229,6 +233,11 @@ fn mm_per_px(proj: &Proj, c: Vec3) -> Option<f64> {
     (px > 1e-9).then(|| 1.0 / px)
 }
 
+/// Radius shared by the triad rings and the selected-axis Rotate handle.
+pub(crate) fn ring_radius(proj: &Proj, centre: Vec3) -> Option<f64> {
+    Some(mm_per_px(proj, centre)? * LEN_PX * RING)
+}
+
 fn snap(v: f64, step: f64, free: bool) -> f64 {
     if free || step <= 0.0 { v } else { (v / step).round() * step }
 }
@@ -243,9 +252,52 @@ pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
     mm_per_px(proj, t.center).and_then(|scale| shapes(proj, t, scale * LEN_PX)).is_some_and(|sh| hit(&sh, p).is_some())
 }
 
+/// The region the triad's handles occupy on screen: where a press takes one of them. A value
+/// box over it takes the press before the gizmo sees it (#6608).
+pub fn handles_region(proj: &Proj, t: &Triad) -> Option<egui::Rect> {
+    let l = mm_per_px(proj, t.center)? * LEN_PX;
+    let sh = shapes(proj, t, l)?;
+    let mut pts = vec![sh.ball];
+    for (_, a, b) in &sh.arrows {
+        pts.push(*a);
+        pts.push(*b);
+    }
+    for (_, ring) in &sh.rings {
+        pts.extend(ring.iter().copied());
+    }
+    for (_, q) in &sh.planes {
+        for (&a, &b) in q.edges() {
+            pts.push(a);
+            pts.push(b);
+        }
+    }
+    let mut min = sh.ball;
+    let mut max = sh.ball;
+    for p in pts {
+        min.x = min.x.min(p.x);
+        min.y = min.y.min(p.y);
+        max.x = max.x.max(p.x);
+        max.y = max.y.max(p.y);
+    }
+    Some(egui::Rect::from_min_max(min, max).expand(HIT_TOLERANCE))
+}
+
+/// The handle a press landed on this frame without starting a drag, if any: a click, or a press
+/// and release that arrived in one frame, which no drag ever begins from. Read it once per frame
+/// after [`show`], with the same `id`; it moves nothing.
+pub fn take_click(ui: &egui::Ui, id: egui::Id) -> Option<Handle> {
+    ui.data_mut(|d| {
+        let key = id.with("click");
+        let handle = d.get_temp::<Handle>(key);
+        d.remove::<Handle>(key);
+        handle
+    })
+}
+
 /// Draw the triad and run a drag on it. `step` is the distance snap step.
 pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
     let tk = Tokens::get();
+    ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
     let l = mm_per_px(proj, t.center)? * LEN_PX;
     LAST.with(|x| *x.borrow_mut() = Some((t.center, l)));
     let sh = shapes(proj, t, l)?;
@@ -260,7 +312,7 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
     let hovered = if state.is_none() { pointer.filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(|p| hit(&sh, p)) } else { None };
     let active = state.map(|s| s.handle).or(hovered);
     let hot = |h: Handle| active == Some(h);
-    let col = |h: Handle, i: usize| if hot(h) { tk.accent } else { tk.gizmo[i.min(2)] };
+    let col = |h: Handle, i: usize| if hot(h) { tk.accent } else { tk.axes()[i.min(2)] };
     for (i, pts) in &sh.rings {
         painter.add(Shape::line(pts.clone(), Stroke::new(if hot(Handle::Ring(*i)) { 3.0 } else { 1.8 }, col(Handle::Ring(*i), *i))));
     }
@@ -273,11 +325,36 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
     }
     let bc = if hot(Handle::Ball) { tk.accent } else { Color32::from_gray(235) };
     painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, Color32::from_gray(60)));
-    let p = pointer?;
-    active?;
+    // The handle under the press itself, owned as `hovered` is (this layer, inside the view): a
+    // press and release in one frame can end with the pointer somewhere else, even off the triad.
+    let pressed = || {
+        let at = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, pos, .. } => Some(*pos),
+                _ => None,
+            })
+        })?;
+        let owned = ui.clip_rect().intersect(proj.rect).contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+        owned.then(|| hit(&sh, at)).flatten()
+    };
+    let click = |h: Option<Handle>| {
+        if let Some(h) = h {
+            ui.data_mut(|d| d.insert_temp(id.with("click"), h));
+        }
+    };
+    let (Some(p), Some(_)) = (pointer, active) else {
+        if state.is_none() {
+            click(pressed());
+        }
+        return None;
+    };
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     let r = ui.interact(Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
-    let free = ui.input(|i| i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command);
+    // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
+    let free = crate::tool_modifiers::manipulator_free();
+    if state.is_some() || r.dragged() || r.drag_started() {
+        crate::tool_modifiers::set_manipulator_dragging(true);
+    }
     let view = proj.ray(sh.ball).1;
     let plane_normal = |h: Handle| match h {
         Handle::Plane(i) | Handle::Ring(i) => DIRS[i],
@@ -288,6 +365,7 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
         Some(s) => s,
         None => {
             if !r.drag_started() {
+                click(pressed());
                 return None;
             }
             let h = hovered?;
@@ -306,6 +384,23 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
             started = true;
             s
         }
+    };
+    let done = r.drag_stopped() || !r.dragged() && !started;
+    // The frame's events can hold the release and further movement — the hand keeps moving as
+    // the button goes up, or input queued during a busy frame — and `p` is already past the
+    // release then. The release event itself carries where the button was let go (#8265): take
+    // the final change from there, so the drag ends where the button was released, not where
+    // the mouse has since got to.
+    let p = if done {
+        ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
+                _ => None,
+            })
+        })
+        .unwrap_or(p)
+    } else {
+        p
     };
     let change = match st.handle {
         Handle::Axis(i) => {
@@ -333,7 +428,6 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
             Change::Translate(Vec3::new(snap(d.x, step, free), snap(d.y, step, free), snap(d.z, step, free)))
         }
     };
-    let done = r.drag_stopped() || !r.dragged() && !started;
     if done {
         ui.data_mut(|d| d.remove::<State>(id));
     } else {
@@ -423,7 +517,7 @@ mod tests {
         let limit = (0.45 * 2f64.sqrt() * LEN_PX) as f32 + 3.0;
         let mut worst = 0.0f32;
         for dir in crate::viewport::orbit_directions() {
-            let cam = solidcraft_engine::render::Camera::default().looking_from(dir);
+            let cam = solidcraft_viewport::Camera::default().looking_from(dir);
             let proj = Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect };
             let l = mm_per_px(&proj, t.center).unwrap() * LEN_PX;
             let sh = shapes(&proj, &t, l).unwrap();

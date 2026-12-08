@@ -4,7 +4,9 @@
 //! round item measures from its centre or axis, with the closest and farthest distances too.
 
 use serde_json::{Value, json};
-use solidcraft_geom::Vec3;
+use solidcore_record::Vec3;
+use solidcraft_geom::UnitVec3;
+use solidcraft_geom::prelude::*;
 
 use std::f64::consts::{PI, TAU};
 
@@ -17,7 +19,7 @@ pub(crate) enum Shape {
     /// around the axis (2π all the way round).
     Round {
         center: Vec3,
-        axis: Vec3,
+        axis: UnitVec3,
         radius: f64,
         angle: f64,
         planar: bool,
@@ -26,7 +28,7 @@ pub(crate) enum Shape {
     },
     Plane {
         point: Vec3,
-        normal: Vec3,
+        normal: UnitVec3,
     },
     Line {
         a: Vec3,
@@ -68,10 +70,30 @@ pub(crate) fn add_round(v: &mut Value, shape: &Shape) {
     });
 }
 
+/// The radius of a toroidal or spherical face, added to its description: a fillet round a
+/// circular edge is a torus whose tube radius is the fillet's (`major_radius` is the ring
+/// through the middle of the rolling ball), a ball or a spherical corner patch a sphere. These
+/// faces have no axis to measure from, so they stay out of [`Shape`].
+pub(crate) fn add_curved(v: &mut Value, surface: Option<solidcraft_kernel::FaceSurface>) {
+    use solidcraft_kernel::FaceSurface;
+    let (radius, kind) = match surface {
+        Some(FaceSurface::Torus { minor, major, .. }) if minor.is_finite() && minor > 0.0 => {
+            if major.is_finite() {
+                v["major_radius"] = json!(major.abs());
+            }
+            (minor, "torus")
+        }
+        Some(FaceSurface::Sphere { radius, .. }) if radius.is_finite() && radius > 0.0 => (radius, "sphere"),
+        _ => return,
+    };
+    v["diameter"] = json!(2.0 * radius);
+    v["radius"] = json!(radius);
+    v["surface"] = json!(kind);
+}
+
 /// Cylinder `axis` through `origin` of radius `radius` over the points of its face: the
 /// round shape, centred level with the middle of the face, with its extent and coverage.
-pub(crate) fn cylinder(origin: Vec3, axis: Vec3, radius: f64, pts: &[Vec3]) -> Option<Shape> {
-    let axis = axis.normalized()?;
+pub(crate) fn cylinder(origin: Vec3, axis: UnitVec3, radius: f64, pts: &[Vec3]) -> Option<Shape> {
     if pts.is_empty() || !(radius.is_finite() && radius > 0.0) {
         return None;
     }
@@ -83,7 +105,7 @@ pub(crate) fn cylinder(origin: Vec3, axis: Vec3, radius: f64, pts: &[Vec3]) -> O
 }
 
 /// The angle around the axis the points cover: a whole turn less the widest gap between them.
-pub(crate) fn coverage(center: Vec3, axis: Vec3, pts: &[Vec3]) -> f64 {
+pub(crate) fn coverage(center: Vec3, axis: UnitVec3, pts: &[Vec3]) -> f64 {
     let x = axis.any_perp();
     let y = axis.cross(x);
     let mut angles: Vec<f64> = pts
@@ -105,7 +127,7 @@ pub(crate) fn coverage(center: Vec3, axis: Vec3, pts: &[Vec3]) -> f64 {
 }
 
 /// The unit direction a point leaves the axis at, towards the middle of the face's points.
-fn bulge(center: Vec3, axis: Vec3, pts: &[Vec3]) -> Option<Vec3> {
+fn bulge(center: Vec3, axis: UnitVec3, pts: &[Vec3]) -> Option<Vec3> {
     let sum = pts.iter().fold(Vec3::ZERO, |acc, p| {
         let d = *p - center;
         acc + (d - axis * d.dot(axis)).normalized().unwrap_or(Vec3::ZERO)
@@ -114,7 +136,7 @@ fn bulge(center: Vec3, axis: Vec3, pts: &[Vec3]) -> Option<Vec3> {
 }
 
 /// Closest points of two infinite lines (a point and a unit direction each).
-fn line_line(p1: Vec3, d1: Vec3, p2: Vec3, d2: Vec3) -> (Vec3, Vec3) {
+fn line_line(p1: Vec3, d1: UnitVec3, p2: Vec3, d2: UnitVec3) -> (Vec3, Vec3) {
     let w = p1 - p2;
     let b = d1.dot(d2);
     let denom = 1.0 - b * b;
@@ -127,8 +149,8 @@ fn line_line(p1: Vec3, d1: Vec3, p2: Vec3, d2: Vec3) -> (Vec3, Vec3) {
     (p1 + d1 * s, p2 + d2 * t)
 }
 
-fn parallel(a: Vec3, b: Vec3) -> bool {
-    a.cross(b).len() < 1e-6
+fn parallel(a: impl Into<Vec3>, b: impl Into<Vec3>) -> bool {
+    a.into().cross(b).len() < 1e-6
 }
 
 /// A measurement from a round item's centre or axis.
@@ -170,14 +192,20 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
     let Shape::Round { center: ca, axis: na, radius: ra, planar: pa, lo: loa, hi: hia, .. } = *a else { return None };
     let full_a = a.full();
     let c = match *b {
-        Shape::Round { center: cb, axis: nb, radius: rb, lo: lob, hi: hib, .. } => {
+        Shape::Round { center: cb, axis: nb, radius: rb, planar: pb, lo: lob, hi: hib, .. } => {
+            // A picked circle/arc has a fixed centre; only a cylindrical face has an
+            // infinite axis. Do not project a rim's centre onto an imaginary extension.
+            let (from, to) = match (pa, pb) {
+                (true, true) => (ca, cb),
+                (true, false) => (ca, cb + nb * (ca - cb).dot(nb)),
+                (false, true) => (ca + na * (cb - ca).dot(na), cb),
+                (false, false) => line_line(ca, na, cb, nb),
+            };
+            let (mut min, mut max) = (None, None);
             if parallel(na, nb) {
                 let w = cb - ca;
                 let along = w.dot(na);
-                // Drawn level with A's centre: on B's axis, the foot of A's centre.
-                let foot = cb - na * along;
                 let d = (w - na * along).len();
-                let (mut min, mut max) = (None, None);
                 if full_a && b.full() {
                     // B's extent along A's axis.
                     let s = if na.dot(nb) >= 0.0 { 1.0 } else { -1.0 };
@@ -189,11 +217,8 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                     min = Some(near.hypot(gap));
                     max = Some(far.hypot(reach));
                 }
-                Centre { distance: d, from: ca, to: foot, min, max }
-            } else {
-                let (p, q) = line_line(ca, na, cb, nb);
-                Centre { distance: p.dist(q), from: p, to: q, min: None, max: None }
             }
+            Centre { distance: from.dist(to), from, to, min, max }
         }
         Shape::Plane { point, normal } => {
             let n = normal.normalized()?;
@@ -211,12 +236,23 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
             }
         }
         Shape::Line { a: la, b: lb } => {
-            let dir = (lb - la).normalized()?;
-            let (p, q) = line_line(ca, na, la, dir);
-            let d = p.dist(q);
+            let dir = (lb - la).unit()?;
             let across = dir.dot(na).abs() < 1e-6;
-            let min = (full_a && across && d >= ra).then_some(d - ra);
-            Centre { distance: d, from: p, to: q, min, max: None }
+            if pa {
+                // A circle/arc has a fixed centre. Project that point onto the picked
+                // finite edge, retaining the height difference and clamping to its ends.
+                let to = la + dir * (ca - la).dot(dir).clamp(0.0, (lb - la).len());
+                let offset = to - ca;
+                let height = offset.dot(na);
+                let radial = (offset - na * height).len();
+                let min = (full_a && across && radial >= ra).then(|| (radial - ra).hypot(height));
+                Centre { distance: ca.dist(to), from: ca, to, min, max: None }
+            } else {
+                let (p, q) = line_line(ca, na, la, dir);
+                let d = p.dist(q);
+                let min = (full_a && across && d >= ra).then_some(d - ra);
+                Centre { distance: d, from: p, to: q, min, max: None }
+            }
         }
         Shape::Point(p) => {
             if pa {
@@ -233,6 +269,32 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
         Shape::Other => return None,
     };
     (c.distance.is_finite() && c.from.is_finite() && c.to.is_finite()).then_some(c)
+}
+
+/// The distance between two planes, `from` on the first and `to` on the second.
+///
+/// Parallel planes (normals within 1e-6 rad, as [`parallel`] counts axes) are the
+/// perpendicular gap between them (#11833), measured from `anchor` (a point of the first item,
+/// so the dimension is drawn on it) moved onto the first plane. Planes at an angle meet: only
+/// when both run on for ever (datum planes, `meet`) is that a distance of zero on their line of
+/// intersection; a face ends, so its distance is left to its own points (`None`).
+pub(crate) fn plane_plane(p1: Vec3, n1: UnitVec3, p2: Vec3, n2: UnitVec3, anchor: Vec3, meet: bool) -> Option<(f64, Vec3, Vec3)> {
+    let (v1, v2) = (n1.vec(), n2.vec());
+    let across = v1.cross(v2);
+    if across.len() < 1e-6 {
+        let from = anchor - v1 * (anchor - p1).dot(v1);
+        let h = (from - p2).dot(v1);
+        return Some((h.abs(), from, from - v1 * h));
+    }
+    if !meet {
+        return None;
+    }
+    // The point of both planes nearest the first plane's point: from `p1` across the first
+    // plane, square to the line `n1 × n2`, until it reaches the second plane. Worked from the
+    // cross product, not `1 - (n1·n2)²`, which cancels when the planes are nearly parallel.
+    let w = across.cross(v1);
+    let p = p1 + w * ((p2 - p1).dot(v2) / across.dot(across));
+    p.is_finite().then_some((0.0, p, p))
 }
 
 /// A slot's sizes: width (the ends' diameter), the distance between the ends' centres and the
@@ -254,9 +316,9 @@ impl Slot {
 /// sides. `arcs` are (centre, radius, swept angle) with pieces of one end already merged,
 /// `lines` the straight pieces (2D, in the sketch plane).
 pub(crate) fn slot_outline(
-    arcs: &[(solidcraft_geom::Vec2, f64, f64)],
-    lines: &[(solidcraft_geom::Vec2, solidcraft_geom::Vec2)],
-) -> Option<(solidcraft_geom::Vec2, solidcraft_geom::Vec2, f64)> {
+    arcs: &[(solidcore_record::Vec2, f64, f64)],
+    lines: &[(solidcore_record::Vec2, solidcore_record::Vec2)],
+) -> Option<(solidcore_record::Vec2, solidcore_record::Vec2, f64)> {
     let [(c1, r1, s1), (c2, r2, s2)] = arcs else { return None };
     let tol = 1e-6 * (1.0 + r1.abs() + c1.dist(*c2));
     if (r1 - r2).abs() > tol || (s1.abs() - PI).abs() > 1e-4 || (s2.abs() - PI).abs() > 1e-4 || c1.dist(*c2) <= tol || lines.is_empty() {
@@ -264,7 +326,7 @@ pub(crate) fn slot_outline(
     }
     let along = (*c2 - *c1).normalized()?;
     // Every straight piece runs along the slot, `r` to one side of the centre line.
-    let side = |p: solidcraft_geom::Vec2| (p - *c1).cross(along);
+    let side = |p: solidcore_record::Vec2| (p - *c1).cross(along);
     let ok = lines.iter().all(|(a, b)| {
         let d = *b - *a;
         d.cross(along).abs() <= tol * (1.0 + d.len()) && (side(*a).abs() - r1).abs() <= tol && (side(*b).abs() - r1).abs() <= tol
@@ -325,10 +387,10 @@ pub(crate) fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(sol
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_geom::Vec2;
+    use solidcore_record::Vec2;
 
     fn circle(c: Vec3, r: f64) -> Shape {
-        Shape::Round { center: c, axis: Vec3::Z, radius: r, angle: TAU, planar: true, lo: 0.0, hi: 0.0 }
+        Shape::Round { center: c, axis: UnitVec3::Z, radius: r, angle: TAU, planar: true, lo: 0.0, hi: 0.0 }
     }
 
     #[test]
@@ -340,9 +402,53 @@ mod tests {
     }
 
     #[test]
+    fn circles_at_different_heights_keep_both_actual_centres() {
+        let (a, b) = (Vec3::new(0.0, 0.0, 10.0), Vec3::new(34.0, 19.0, 32.0));
+        let c = centre(&circle(a, 4.0), &circle(b, 4.0)).unwrap();
+        assert_eq!((c.from, c.to), (a, b));
+        assert!((c.distance - 2001_f64.sqrt()).abs() < 1e-12);
+        assert!((c.min.unwrap() - (1517_f64.sqrt() - 8.0).hypot(22.0)).abs() < 1e-12);
+        assert!((c.max.unwrap() - (1517_f64.sqrt() + 8.0).hypot(22.0)).abs() < 1e-12);
+        let swapped = centre(&circle(b, 4.0), &circle(a, 4.0)).unwrap();
+        assert_eq!((swapped.from, swapped.to, swapped.distance), (b, a, c.distance));
+    }
+
+    #[test]
+    fn arcs_on_different_planes_measure_between_their_centres() {
+        let a = Shape::Round { center: Vec3::ZERO, axis: UnitVec3::Z, radius: 2.0, angle: PI, planar: true, lo: 0.0, hi: 0.0 };
+        let b = Shape::Round { center: Vec3::new(3.0, 4.0, 12.0), axis: UnitVec3::X, radius: 4.0, angle: PI / 2.0, planar: true, lo: 0.0, hi: 0.0 };
+        let c = centre(&a, &b).unwrap();
+        assert_eq!((c.from, c.to, c.distance), (Vec3::ZERO, Vec3::new(3.0, 4.0, 12.0), 13.0));
+        assert!(c.min.is_none() && c.max.is_none());
+    }
+
+    #[test]
+    fn a_circle_to_a_cylinder_uses_its_fixed_centre_and_the_cylinders_axis() {
+        let a = circle(Vec3::new(0.0, 0.0, 10.0), 4.0);
+        for axis in [UnitVec3::Z, UnitVec3::X] {
+            let b = Shape::Round { center: Vec3::new(34.0, 19.0, 27.0), axis, radius: 4.0, angle: TAU, planar: false, lo: -5.0, hi: 5.0 };
+            let c = centre(&a, &b).unwrap();
+            let expected = if axis == UnitVec3::Z { Vec3::new(34.0, 19.0, 10.0) } else { Vec3::new(0.0, 19.0, 27.0) };
+            assert_eq!((c.from, c.to), (Vec3::new(0.0, 0.0, 10.0), expected));
+            assert!((c.distance - c.from.dist(expected)).abs() < 1e-12);
+            let swapped = centre(&b, &a).unwrap();
+            assert_eq!((swapped.from, swapped.to, swapped.distance), (c.to, c.from, c.distance));
+        }
+    }
+
+    #[test]
+    fn two_cylindrical_faces_still_measure_axis_pitch() {
+        let a = Shape::Round { center: Vec3::new(0.0, 0.0, 5.0), axis: UnitVec3::Z, radius: 4.0, angle: TAU, planar: false, lo: -5.0, hi: 5.0 };
+        let b = Shape::Round { center: Vec3::new(34.0, 19.0, 27.0), axis: UnitVec3::Z, radius: 4.0, angle: TAU, planar: false, lo: -5.0, hi: 5.0 };
+        let c = centre(&a, &b).unwrap();
+        assert_eq!((c.from, c.to), (Vec3::new(0.0, 0.0, 5.0), Vec3::new(34.0, 19.0, 5.0)));
+        assert!((c.distance - 1517_f64.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
     fn a_cylinder_to_a_side_plane_measures_from_its_axis() {
-        let cyl = Shape::Round { center: Vec3::new(10.0, 15.0, 5.0), axis: Vec3::Z, radius: 2.5, angle: TAU, planar: false, lo: -5.0, hi: 5.0 };
-        let plane = Shape::Plane { point: Vec3::ZERO, normal: Vec3::new(-1.0, 0.0, 0.0) };
+        let cyl = Shape::Round { center: Vec3::new(10.0, 15.0, 5.0), axis: UnitVec3::Z, radius: 2.5, angle: TAU, planar: false, lo: -5.0, hi: 5.0 };
+        let plane = Shape::Plane { point: Vec3::ZERO, normal: -UnitVec3::X };
         let c = centre(&cyl, &plane).unwrap();
         assert!((c.distance - 10.0).abs() < 1e-12);
         assert!((c.min.unwrap() - 7.5).abs() < 1e-12 && (c.max.unwrap() - 12.5).abs() < 1e-12);
@@ -350,12 +456,12 @@ mod tests {
         let d = centre(&plane, &cyl).unwrap();
         assert_eq!((d.from, d.to), (c.to, c.from));
         // A cylinder crossing a plane has no single axis distance.
-        assert!(centre(&cyl, &Shape::Plane { point: Vec3::ZERO, normal: Vec3::Z }).is_none());
+        assert!(centre(&cyl, &Shape::Plane { point: Vec3::ZERO, normal: UnitVec3::Z }).is_none());
     }
 
     #[test]
     fn an_axis_to_a_crossing_edge_is_the_distance_between_the_lines() {
-        let cyl = Shape::Round { center: Vec3::new(10.0, 15.0, 5.0), axis: Vec3::Z, radius: 2.5, angle: TAU, planar: false, lo: -5.0, hi: 5.0 };
+        let cyl = Shape::Round { center: Vec3::new(10.0, 15.0, 5.0), axis: UnitVec3::Z, radius: 2.5, angle: TAU, planar: false, lo: -5.0, hi: 5.0 };
         let edge = Shape::Line { a: Vec3::new(0.0, 0.0, 10.0), b: Vec3::new(40.0, 0.0, 10.0) };
         let c = centre(&cyl, &edge).unwrap();
         assert!((c.distance - 15.0).abs() < 1e-12);
@@ -364,12 +470,54 @@ mod tests {
     }
 
     #[test]
+    fn a_circle_or_arc_to_a_line_keeps_its_real_center() {
+        let edge = Shape::Line { a: Vec3::new(0.0, 0.0, 6.0), b: Vec3::new(68.0, 0.0, 6.0) };
+        for angle in [TAU, PI / 2.0] {
+            let round = Shape::Round { center: Vec3::new(34.0, 25.0, 20.0), axis: UnitVec3::Z, radius: 12.0, angle, planar: true, lo: 0.0, hi: 0.0 };
+            let c = centre(&round, &edge).unwrap();
+            assert_eq!((c.from, c.to), (Vec3::new(34.0, 25.0, 20.0), Vec3::new(34.0, 0.0, 6.0)));
+            assert!((c.distance - 25_f64.hypot(14.0)).abs() < 1e-12);
+            if angle == TAU {
+                assert!((c.min.unwrap() - 13_f64.hypot(14.0)).abs() < 1e-12);
+            } else {
+                assert!(c.min.is_none());
+            }
+            let swapped = centre(&edge, &round).unwrap();
+            assert_eq!((swapped.from, swapped.to, swapped.distance), (c.to, c.from, c.distance));
+        }
+    }
+
+    #[test]
+    fn a_tilted_arc_to_a_sloped_line_keeps_all_components() {
+        let edge = Shape::Line { a: Vec3::ZERO, b: Vec3::new(6.0, 0.0, 6.0) };
+        for axis in [UnitVec3::X, UnitVec3::Y, UnitVec3::Z] {
+            let arc = Shape::Round { center: Vec3::new(3.0, 4.0, 6.0), axis, radius: 2.0, angle: PI, planar: true, lo: 0.0, hi: 0.0 };
+            let c = centre(&arc, &edge).unwrap();
+            assert!(c.from.dist(Vec3::new(3.0, 4.0, 6.0)) < 1e-12);
+            assert!(c.to.dist(Vec3::new(4.5, 0.0, 4.5)) < 1e-12);
+            assert!((c.distance - 20.5_f64.sqrt()).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_circle_center_to_a_finite_edge_does_not_use_its_extension() {
+        for (center, expected) in [(Vec3::new(20.0, 3.0, 4.0), Vec3::new(10.0, 0.0, 0.0)), (Vec3::new(-10.0, 3.0, 4.0), Vec3::ZERO)] {
+            for (a, b) in [(Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)), (Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO)] {
+                let c = centre(&circle(center, 2.0), &Shape::Line { a, b }).unwrap();
+                assert_eq!((c.from, c.to), (center, expected));
+                assert!((c.distance - 125_f64.sqrt()).abs() < 1e-12);
+            }
+        }
+        assert!(centre(&circle(Vec3::ZERO, 2.0), &Shape::Line { a: Vec3::ZERO, b: Vec3::ZERO }).is_none());
+    }
+
+    #[test]
     fn coverage_of_a_half_and_a_whole_ring() {
         let ring = |n: usize, span: f64| -> Vec<Vec3> {
             (0..=n).map(|i| Vec3::new((span * i as f64 / n as f64).cos(), (span * i as f64 / n as f64).sin(), 0.0)).collect()
         };
-        assert!((coverage(Vec3::ZERO, Vec3::Z, &ring(32, PI)) - PI).abs() < 1e-9);
-        assert_eq!(coverage(Vec3::ZERO, Vec3::Z, &ring(32, TAU)), TAU);
+        assert!((coverage(Vec3::ZERO, UnitVec3::Z, &ring(32, PI)) - PI).abs() < 1e-9);
+        assert_eq!(coverage(Vec3::ZERO, UnitVec3::Z, &ring(32, TAU)), TAU);
     }
 
     #[test]
@@ -381,5 +529,43 @@ mod tests {
         let skew = [(Vec2::new(0.0, -3.0), Vec2::new(20.0, -2.0)), (Vec2::new(20.0, 3.0), Vec2::new(0.0, 3.0))];
         assert!(slot_outline(&arcs, &skew).is_none());
         assert!(slot_outline(&[(Vec2::new(0.0, 0.0), 3.0, PI), (Vec2::new(20.0, 0.0), 4.0, PI)], &lines).is_none());
+    }
+
+    /// Two walls of a box whose normals are parallel only to rounding (#11833): the gap between
+    /// the planes, from the picked point on the first to its foot on the second, never NaN.
+    #[test]
+    fn nearly_parallel_planes_measure_the_gap_between_them() {
+        let tilt = UnitVec3::new(Vec3::new(1e-8, 0.0, 1.0)).unwrap();
+        for (n2, gap) in [(UnitVec3::Z, 20.0), (-UnitVec3::Z, 20.0), (tilt, 20.0)] {
+            let anchor = Vec3::new(7.0, 3.0, 0.5);
+            let (d, from, to) = plane_plane(Vec3::new(100.0, -50.0, 0.0), UnitVec3::Z, Vec3::new(-4.0, 9.0, gap), n2, anchor, false).unwrap();
+            assert!((d - gap).abs() < 1e-6, "{n2:?}: {d}");
+            assert!(from.is_finite() && to.is_finite());
+            assert!(from.dist(Vec3::new(7.0, 3.0, 0.0)) < 1e-12, "from lies on the first plane under the pick: {from:?}");
+            assert!((to.z - gap).abs() < 1e-6 && (to - from).cross(Vec3::Z).len() < 1e-6, "to lies on the second plane: {to:?}");
+        }
+    }
+
+    /// Planes at an angle: datum planes meet (zero, on both planes); faces end, so their
+    /// distance is left to their points.
+    #[test]
+    fn planes_at_an_angle_meet_only_when_they_run_on() {
+        let (p1, p2) = (Vec3::new(0.0, 0.0, 5.0), Vec3::new(3.0, 0.0, 0.0));
+        let n2 = UnitVec3::new(Vec3::new(1.0, 0.0, 1.0)).unwrap();
+        let (d, from, to) = plane_plane(p1, UnitVec3::Z, p2, n2, p1, true).unwrap();
+        assert_eq!((d, from), (0.0, to));
+        assert!(from.is_finite() && (from.z - 5.0).abs() < 1e-12 && (from - p2).dot(n2.vec()).abs() < 1e-12, "{from:?}");
+        assert!(plane_plane(p1, UnitVec3::Z, p2, n2, p1, false).is_none());
+        assert!(plane_plane(p1, UnitVec3::Z, p2, UnitVec3::X, p1, true).is_some_and(|(_, p, _)| p.is_finite()));
+        // Just past parallel and far from the origin: the point still lies on both planes.
+        for (tilt, z1, z2) in [(2e-6, 0.0, 20.0), (2e-6, 100.0, 120.0), (1.01e-6, 1e5, 100_020.0)] {
+            let (p1, p2) = (Vec3::new(3.0, -4.0, z1), Vec3::new(-7.0, 2.0, z2));
+            let n2 = UnitVec3::new(Vec3::new(tilt, 0.0, 1.0)).unwrap();
+            let (d, p, _) = plane_plane(p1, UnitVec3::Z, p2, n2, p1, true).unwrap();
+            let scale = 1.0 + p.len();
+            assert_eq!(d, 0.0);
+            assert!((p.z - z1).abs() < 1e-9 * scale, "tilt {tilt}: {p:?} off the first plane");
+            assert!((p - p2).dot(n2.vec()).abs() < 1e-9 * scale, "tilt {tilt}: {p:?} off the second plane");
+        }
     }
 }
