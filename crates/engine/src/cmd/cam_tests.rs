@@ -204,6 +204,44 @@ fn contour_face_and_drill_from_sketches() {
     assert_eq!(run(&mut s, "cam.list", json!({}))["setups"][0]["operations"].as_array().unwrap().len(), 2);
 }
 
+#[test]
+fn contour_profiles_cut_only_the_selected_sketch_profile() {
+    let mut s = pocket_job(0.0, json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circles"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [8, 10], "radius": 4}));
+    run(&mut s, "sketch.circle.center", json!({"center": [32, 10], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    for (index, center, other) in [(0, 8.0, 32.0), (1, 32.0, 8.0)] {
+        let op = run(
+            &mut s,
+            "cam.op.contour",
+            json!({
+                "sketch": "Circles",
+                "profiles": [index],
+                "tool": 1,
+                "spindle_rpm": 12000,
+                "feed": 600,
+                "bottom": -3,
+                "stepdown": 3,
+                "ramp_angle": 0
+            }),
+        );
+        let listed = run(&mut s, "cam.list", json!({}));
+        let geometry = &listed["setups"][0]["operations"][index]["geometry"];
+        assert_eq!(geometry["profiles"], json!({"type": "indices", "indices": [index]}));
+
+        let world = run(&mut s, "cam.toolpath", json!({"op": op["name"]}));
+        let points = world["operations"][0]["points"].as_array().unwrap();
+        let cuts: Vec<(f64, f64)> = points.iter().filter(|p| p[3] == true).map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect();
+        assert!(!cuts.is_empty());
+        for (x, y) in &cuts {
+            assert!((x - center).hypot(y - 10.0) <= 7.05, "cut point ({x}, {y}) is outside selected profile {index}");
+            assert!((x - other).hypot(y - 10.0) > 16.9, "cut point ({x}, {y}) is near the other profile");
+        }
+    }
+}
+
 /// A 60 × 40 × 10 plate (top at Z 0) with a 40 × 20 pocket `depth` deep and a 4 mm hole through it.
 fn machined_plate() -> Session {
     let mut s = Session::default();
@@ -903,4 +941,46 @@ fn hostile_cam_params_never_panic() {
             }
         }
     }
+}
+
+#[test]
+fn vcarve_from_a_sketch_posts_varying_z_and_warnings() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "v", "diameter": 6, "included_angle": 90}));
+    // A new V bit derives the longest flute its cone allows: 3 mm for a 6 mm 90° bit.
+    let tool = s.doc.manufacture.tool(1).cloned().unwrap();
+    assert_eq!((tool.kind, tool.included_angle, tool.tip_diameter), (solidcraft_cam::ToolKind::VBit, Some(90.0), Some(0.0)));
+    close(tool.flute_length, 3.0, 1e-9);
+    run(&mut s, "cam.setup.create", json!({}));
+
+    let made = run(&mut s, "cam.op.vcarve", json!({"sketch": "Plate", "tool": 1, "spindle_rpm": 12000, "feed": 600, "depth_limit": 3}));
+    assert_eq!(made["name"], "V-Carve1");
+    close(made["lowest_z"].as_f64().unwrap(), -3.0, 1e-9);
+    let listed = run(&mut s, "cam.list", json!({}));
+    let op = &listed["setups"][0]["operations"][0];
+    assert_eq!(op["kind"], "v-carve");
+    assert_eq!(op["inputs"]["depth_limit"], "3");
+    assert!(op["warnings"][0].as_str().unwrap().contains("wider than the bit reaches"));
+
+    // The G-code follows the rings with a varying Z, and the warning is surfaced too.
+    let posted = run(&mut s, "cam.post", json!({}));
+    let gcode = posted["gcode"].as_str().unwrap();
+    assert!(posted["warnings"][0].as_str().unwrap().contains("wider than the bit reaches"));
+    let pts = cuts(gcode);
+    let zs: std::collections::BTreeSet<i64> = pts.iter().map(|p| (p.z * 1000.0).round() as i64).collect();
+    assert!(zs.len() > 3, "expected varying Z, got {zs:?}");
+    let lowest = pts.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+    close(lowest, -3.0, 1e-6);
+
+    // A missing, non-positive, over-long, or disagreeing depth limit is refused.
+    assert!(s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1})).is_err());
+    assert!(s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1, "depth_limit": 0})).is_err());
+    assert!(s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1, "spindle_rpm": 12000, "feed": 600, "depth_limit": 4})).is_err());
+    assert!(
+        s.execute("cam.op.vcarve", &json!({"sketch": "Plate", "tool": 1, "spindle_rpm": 12000, "feed": 600, "depth_limit": 2, "bottom": -1}))
+            .is_err()
+    );
 }

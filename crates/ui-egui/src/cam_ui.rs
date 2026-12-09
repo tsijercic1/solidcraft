@@ -13,8 +13,9 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
+use solidcraft_ui_text::{format as trf, tr};
 
-const TOOL_KINDS: [&str; 3] = ["flat", "ball", "drill"];
+const TOOL_KINDS: [&str; 4] = ["flat", "ball", "drill", "v"];
 const SIDES: [&str; 3] = ["outside", "inside", "on"];
 /// What a facing operation's boundary is, when no faces are picked.
 const FACE_BOUNDS: [&str; 3] = ["stock", "part", "sketch"];
@@ -34,6 +35,7 @@ pub enum OpKind {
     Contour,
     Pocket,
     Drill,
+    VCarve,
 }
 
 impl OpKind {
@@ -43,6 +45,7 @@ impl OpKind {
             OpKind::Contour => "cam.op.contour",
             OpKind::Pocket => "cam.op.pocket",
             OpKind::Drill => "cam.op.drill",
+            OpKind::VCarve => "cam.op.vcarve",
         }
     }
     fn title(self) -> &'static str {
@@ -51,6 +54,7 @@ impl OpKind {
             OpKind::Contour => "2D CONTOUR",
             OpKind::Pocket => "2D POCKET",
             OpKind::Drill => "DRILL",
+            OpKind::VCarve => "V-CARVE",
         }
     }
 }
@@ -73,6 +77,9 @@ pub struct ToolForm {
     pub kind: usize,
     pub diameter: String,
     pub flute_length: String,
+    /// A V bit's included angle (degrees) and tip diameter (mm).
+    pub included_angle: String,
+    pub tip_diameter: String,
     pub description: String,
     pub flutes: String,
     pub spindle_rpm: String,
@@ -111,6 +118,7 @@ pub struct Editing {
     /// Index into [`FACE_BOUNDS`] (facing only).
     pub boundary: usize,
     pub sketch: String,
+    pub profiles: Vec<usize>,
     pub faces: Vec<(String, Vec3)>,
 }
 
@@ -133,12 +141,17 @@ pub struct OpForm {
     /// Picked faces (body, a point on the face); when there are any they are cut, not the sketch.
     pub faces: Vec<(String, Vec3)>,
     pub sketch: String,
+    /// Selected profile indices; empty means all profiles of the sketch.
+    pub profiles: Vec<usize>,
     pub tool: String,
     pub spindle_rpm: String,
     pub feed: String,
     pub plunge_feed: String,
     pub top: String,
     pub bottom: String,
+    /// A V-carve's flat floor depth and its ring spacing.
+    pub depth_limit: String,
+    pub step: String,
     pub stepdown: String,
     pub stepover: String,
     pub side: usize,
@@ -370,6 +383,33 @@ fn selected_faces(app: &SolveApp) -> Vec<(String, Vec3)> {
         .collect()
 }
 
+/// The selected profiles of the first sketch represented in the selection.
+fn selected_profile_group(app: &SolveApp) -> Option<(u64, Vec<usize>)> {
+    let sketch = app.session.selection.iter().find_map(|s| match s {
+        solidcraft_engine::Sel::Profile { sketch, .. } => Some(*sketch),
+        _ => None,
+    })?;
+    let mut profiles: Vec<usize> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            solidcraft_engine::Sel::Profile { sketch: selected, index } if *selected == sketch => Some(*index),
+            _ => None,
+        })
+        .collect();
+    profiles.sort_unstable();
+    profiles.dedup();
+    (!profiles.is_empty()).then_some((sketch, profiles))
+}
+
+/// The selection's first profile group, if its sketch still exists.
+fn selected_profile_sketch(app: &SolveApp) -> Option<(String, Vec<usize>)> {
+    let (id, profiles) = selected_profile_group(app)?;
+    let feature = app.session.doc.feature(id)?;
+    matches!(feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }).then(|| (feature.name.clone(), profiles))
+}
+
 /// Whether `id` is a Manufacture command, and the window it opens if so.
 pub fn start(app: &mut SolveApp, id: &str) -> bool {
     if !id.starts_with("cam.") {
@@ -382,32 +422,60 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
     };
     let first_tool = lists.tools.first().map(|t| t.0.clone()).unwrap_or_default();
     let op = |kind: OpKind| {
-        let sketch = app
-            .session
-            .doc
-            .features
-            .iter()
-            .rev()
-            .find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }))
-            .map(|f| f.name.clone())
-            .unwrap_or_default();
         let faces = selected_faces(app);
+        let selected_profiles = if faces.is_empty() { selected_profile_group(app) } else { None };
+        let selected_sketch = if faces.is_empty() {
+            selected_profiles.as_ref().map(|(id, _)| *id).or_else(|| {
+                app.session.selection.iter().find_map(|s| match s {
+                    solidcraft_engine::Sel::SketchCurve { sketch: Some(id), .. } | solidcraft_engine::Sel::ExternalSketchCurve { sketch: id, .. } => {
+                        Some(*id)
+                    }
+                    solidcraft_engine::Sel::Feature { id }
+                        if app.session.doc.feature(*id).is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. })) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+            })
+        } else {
+            None
+        };
+        let selected_feature = selected_sketch
+            .and_then(|id| app.session.doc.feature(id).filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. })));
+        let latest_sketch = app.session.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }));
+        let feature = selected_feature.or(latest_sketch);
+        let sketch = feature.map(|f| f.name.clone()).unwrap_or_default();
+        let profiles = match (feature, selected_profiles) {
+            (Some(feature), Some((id, profiles))) if feature.id == id => profiles,
+            _ => Vec::new(),
+        };
         let has_bodies = app.session.world_state().is_ok_and(|st| !st.bodies.is_empty());
+        let boundary = if kind == OpKind::Face && selected_feature.is_some() {
+            2
+        } else if has_bodies {
+            0
+        } else {
+            2
+        };
         Form::Op(Box::new(OpForm {
             kind,
             filled_for: String::new(),
             flutes: 0,
             chip_load: String::new(),
-            // Facing covers the stock when there is a body to have stock round, else a sketch.
-            boundary: if has_bodies { 0 } else { 2 },
+            // A selected sketch is the facing boundary; otherwise face stock when a body exists.
+            boundary,
             limit: 0,
             margin: String::new(),
             editing: None,
             name: String::new(),
             // Faces, and the stock a facing operation covers, give the heights themselves.
-            bottom: if faces.is_empty() && !(kind == OpKind::Face && has_bodies) { "-5 mm".into() } else { String::new() },
+            bottom: if kind != OpKind::VCarve && faces.is_empty() && !(kind == OpKind::Face && has_bodies) { "-5 mm".into() } else { String::new() },
+            depth_limit: String::new(),
+            step: String::new(),
             faces,
             sketch,
+            profiles,
             tool: first_tool.clone(),
             spindle_rpm: String::new(),
             feed: String::new(),
@@ -435,6 +503,8 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
                 kind: 0,
                 diameter: "6 mm".into(),
                 flute_length: String::new(),
+                included_angle: String::new(),
+                tip_diameter: String::new(),
                 description: String::new(),
                 flutes: "2".into(),
                 spindle_rpm: String::new(),
@@ -462,6 +532,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "cam.op.contour" => Some(op(OpKind::Contour)),
         "cam.op.pocket" => Some(op(OpKind::Pocket)),
         "cam.op.drill" => Some(op(OpKind::Drill)),
+        "cam.op.vcarve" => Some(op(OpKind::VCarve)),
         _ => None,
     };
     if id == "cam.toolpath" {
@@ -504,6 +575,18 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
             p.insert("kind".into(), json!(TOOL_KINDS.get(f.kind).copied().unwrap_or("flat")));
             if !f.flutes.trim().is_empty() {
                 p.insert("flutes".into(), json!(number("The number of flutes", &f.flutes)? as u64));
+            }
+            // A V bit's included angle and tip diameter; sent only for V tools.
+            if f.kind == 3 {
+                for (k, what, text) in
+                    [("included_angle", "The included angle", &f.included_angle), ("tip_diameter", "The tip diameter", &f.tip_diameter)]
+                {
+                    if !text.trim().is_empty() {
+                        p.insert(k.into(), json!(number(what, text)?));
+                    } else if f.editing {
+                        p.insert(k.into(), Value::Null);
+                    }
+                }
             }
             // An emptied value is cleared on a tool being edited.
             for (k, what, text) in [
@@ -576,7 +659,12 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
                             (OpKind::Face, 1) => {
                                 p.insert("boundary".into(), json!("part"));
                             }
-                            _ => optional(&mut p, "sketch", &f.sketch),
+                            _ => {
+                                optional(&mut p, "sketch", &f.sketch);
+                                if !f.profiles.is_empty() {
+                                    p.insert("profiles".into(), json!(f.profiles));
+                                }
+                            }
                         }
                     }
                     optional(&mut p, "top", &f.top);
@@ -592,8 +680,14 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
                     }
                     let on_sketch = f.kind != OpKind::Face || f.boundary == 2;
                     let was_on_sketch = f.kind != OpKind::Face || e.boundary == 2;
-                    if f.faces.is_empty() && on_sketch && (f.sketch.trim() != e.sketch || !e.faces.is_empty() || !was_on_sketch) {
+                    if f.faces.is_empty()
+                        && on_sketch
+                        && (f.sketch.trim() != e.sketch || f.profiles != e.profiles || !e.faces.is_empty() || !was_on_sketch)
+                    {
                         p.insert("sketch".into(), json!(f.sketch.trim()));
+                        if !f.profiles.is_empty() {
+                            p.insert("profiles".into(), json!(f.profiles));
+                        }
                     } else if f.faces.is_empty() && !on_sketch && (f.boundary != e.boundary || !e.faces.is_empty()) {
                         p.insert("boundary".into(), json!(FACE_BOUNDS.get(f.boundary).copied().unwrap_or("stock")));
                     }
@@ -622,6 +716,15 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
                     optional(&mut p, "ramp_angle", &f.ramp_angle);
                 }
                 OpKind::Drill => optional(&mut p, "peck", &f.peck),
+                OpKind::VCarve => {
+                    optional(&mut p, "depth_limit", &f.depth_limit);
+                    // A cleared step goes back to the default on an edit.
+                    if !f.step.trim().is_empty() {
+                        p.insert("step".into(), json!(f.step.trim()));
+                    } else if f.editing.is_some() {
+                        p.insert("step".into(), Value::Null);
+                    }
+                }
             }
             if !f.faces.is_empty() && f.editing.as_ref().is_none_or(|e| e.faces != f.faces) {
                 let faces: Vec<Value> = f.faces.iter().map(|(body, at)| json!({"body": body, "point": [at.x, at.y, at.z]})).collect();
@@ -666,6 +769,7 @@ pub fn tool_form(tool: &Value, library: bool) -> Option<Form> {
     let kind = match tool["kind"].as_str()? {
         "ball_endmill" => 1,
         "drill" => 2,
+        "v_bit" => 3,
         _ => 0,
     };
     Some(Form::Tool(Box::new(ToolForm {
@@ -675,6 +779,8 @@ pub fn tool_form(tool: &Value, library: bool) -> Option<Form> {
         kind,
         diameter: format!("{} mm", tool["diameter"].as_f64()?),
         flute_length: format!("{} mm", tool["flute_length"].as_f64()?),
+        included_angle: number("included_angle"),
+        tip_diameter: number("tip_diameter"),
         description: text(tool, "description"),
         flutes: number("flutes"),
         spindle_rpm: number("spindle_rpm"),
@@ -720,6 +826,7 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
         "contour" => OpKind::Contour,
         "pocket" => OpKind::Pocket,
         "drill" => OpKind::Drill,
+        "v-carve" => OpKind::VCarve,
         _ => return None,
     };
     let number = |v: &Value| v.as_f64().map(|x| x.to_string()).unwrap_or_default();
@@ -737,6 +844,20 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
         Some("sketch") => 2,
         _ => 0,
     };
+    let profiles = if op["geometry"]["profiles"]["type"].as_str() == Some("indices") {
+        let mut indices: Vec<usize> = op["geometry"]["profiles"]["indices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .filter_map(|index| usize::try_from(index).ok())
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    } else {
+        Vec::new()
+    };
     Some(Form::Op(Box::new(OpForm {
         kind,
         // An operation's own values are shown; they are only replaced when another tool is chosen.
@@ -749,16 +870,26 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
         boundary,
         limit: usize::from(inputs["inside"].as_bool().unwrap_or(false)),
         margin: text(inputs, "margin"),
-        editing: Some(Editing { setup: setup["id"].as_u64()?, op: op["id"].as_u64()?, boundary, sketch: sketch.clone(), faces: faces.clone() }),
+        editing: Some(Editing {
+            setup: setup["id"].as_u64()?,
+            op: op["id"].as_u64()?,
+            boundary,
+            sketch: sketch.clone(),
+            profiles: profiles.clone(),
+            faces: faces.clone(),
+        }),
         name: text(op, "name"),
         faces,
         sketch,
+        profiles,
         tool: op["tool"].as_u64()?.to_string(),
         spindle_rpm: number(&op["spindle_rpm"]),
         feed: number(&op["cut_feed"]),
         plunge_feed: number(&op["plunge_feed"]),
         top: text(op, "top"),
         bottom: text(op, "bottom"),
+        depth_limit: text(inputs, "depth_limit"),
+        step: text(inputs, "step"),
         stepdown: text(op, "stepdown"),
         stepover: text(inputs, "stepover"),
         side: SIDES.iter().position(|s| Some(*s) == inputs["side"].as_str()).unwrap_or(0),
@@ -1107,7 +1238,7 @@ fn choices(app: &SolveApp, listed: &Value, library: &Value) -> Choices {
     Choices { sketches, tools, data }
 }
 
-fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choices: &Choices) {
+fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], selected_profiles: Option<&(String, Vec<usize>)>, choices: &Choices) {
     // A form's labels stay on one line each.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     egui::Grid::new("sc_cam_form").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| match form {
@@ -1121,8 +1252,13 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choi
             }
             choice(ui, "sc_cam_tool_kind", "Kind", &mut f.kind, &TOOL_KINDS);
             field(ui, "Diameter", &mut f.diameter, "6 mm");
+            if f.kind == 3 {
+                field(ui, "Included angle (deg)", &mut f.included_angle, "90");
+                field(ui, "Tip diameter (mm)", &mut f.tip_diameter, "0");
+            }
             field(ui, "Description", &mut f.description, "");
-            field(ui, "Flute length", &mut f.flute_length, "3 × diameter");
+            let flute_hint = if f.kind == 3 { "(diameter − tip) / (2 · tan(angle / 2))" } else { "3 × diameter" };
+            field(ui, "Flute length", &mut f.flute_length, flute_hint);
             // Speed, flutes, chip load and feed belong together: feed = speed × flutes × chip load.
             let flutes_changed = field(ui, "Flutes", &mut f.flutes, "2");
             let speed_changed = field(ui, "Spindle (rev/min)", &mut f.spindle_rpm, "none");
@@ -1163,7 +1299,31 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choi
                     choice(ui, "sc_cam_face_boundary", "Boundary", &mut f.boundary, &FACE_BOUNDS);
                 }
                 if f.kind != OpKind::Face || f.boundary == 2 {
+                    let old_sketch = f.sketch.clone();
                     pick(ui, "sc_cam_sketch", "Sketch", &mut f.sketch, &choices.sketches);
+                    if f.sketch != old_sketch {
+                        f.profiles.clear();
+                    }
+                    ui.label(tr("ui.profiles"));
+                    ui.horizontal(|ui| {
+                        ui.label(if f.profiles.is_empty() {
+                            tr("ui.cam_profiles_all").to_string()
+                        } else if f.profiles.len() == 1 {
+                            tr("ui.cam_profiles_one").to_string()
+                        } else {
+                            trf("ui.cam_profiles_many", &[("count", &f.profiles.len().to_string())])
+                        });
+                        if ui.small_button(tr("ui.cam_profiles_all")).clicked() {
+                            f.profiles.clear();
+                        }
+                        if ui.add_enabled(selected_profiles.is_some(), egui::Button::new(tr("ui.cam_profiles_use_selected")).small()).clicked()
+                            && let Some((sketch, profiles)) = selected_profiles
+                        {
+                            f.sketch = sketch.clone();
+                            f.profiles = profiles.clone();
+                        }
+                    });
+                    ui.end_row();
                 }
             } else {
                 ui.label("Faces");
@@ -1199,8 +1359,13 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choi
                 _ => ("the sketch plane", "-5 mm"),
             };
             field(ui, "Top", &mut f.top, top);
-            field(ui, "Bottom", &mut f.bottom, bottom);
-            if f.kind != OpKind::Drill {
+            if f.kind == OpKind::VCarve {
+                field(ui, "Depth limit", &mut f.depth_limit, "the flat floor depth");
+                field(ui, "Step", &mut f.step, "0.2 mm");
+            } else {
+                field(ui, "Bottom", &mut f.bottom, bottom);
+            }
+            if f.kind != OpKind::Drill && f.kind != OpKind::VCarve {
                 field(ui, "Stepdown", &mut f.stepdown, "half the tool diameter");
             }
             match f.kind {
@@ -1226,6 +1391,7 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choi
                     field(ui, "Peck depth", &mut f.peck, "one pass");
                     field(ui, "Dwell (s)", &mut f.dwell, "0");
                 }
+                OpKind::VCarve => {}
             }
             if matches!(f.kind, OpKind::Contour | OpKind::Pocket) {
                 field(ui, "Ramp angle", &mut f.ramp_angle, "3 deg (0: plunge)");
@@ -1241,7 +1407,13 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], choi
 }
 
 /// The form's title, grid and OK / Cancel; `true` when OK was pressed.
-fn form_block(ui: &mut egui::Ui, cam: &mut CamUi, selected: &[(String, Vec3)], lists: &Choices) -> bool {
+fn form_block(
+    ui: &mut egui::Ui,
+    cam: &mut CamUi,
+    selected: &[(String, Vec3)],
+    selected_profiles: Option<&(String, Vec<usize>)>,
+    lists: &Choices,
+) -> bool {
     let Some(form) = &mut cam.form else { return false };
     ui.add_space(6.0);
     let title = match form {
@@ -1257,7 +1429,7 @@ fn form_block(ui: &mut egui::Ui, cam: &mut CamUi, selected: &[(String, Vec3)], l
     egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
         ui.label(RichText::new(title).strong());
         ui.add_space(4.0);
-        form_ui(ui, form, selected, lists);
+        form_ui(ui, form, selected, selected_profiles, lists);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ok = ui.button("OK").clicked();
@@ -1487,7 +1659,7 @@ fn tools_window(
                 asked.export = ui.button("Export…").on_hover_text("Write this machine's library to a file").clicked();
             });
             if matches!(cam.form, Some(Form::Tool(_))) {
-                asked.apply |= form_block(ui, cam, &[], lists);
+                asked.apply |= form_block(ui, cam, &[], None, lists);
             }
         }
     });
@@ -1503,6 +1675,7 @@ fn manufacture_window(
     listed: &Value,
     lists: &Choices,
     selected: &[(String, Vec3)],
+    selected_profiles: Option<&(String, Vec<usize>)>,
     dock: Dock,
     asked: &mut Asked,
 ) {
@@ -1626,7 +1799,7 @@ fn manufacture_window(
                 }
             }
             if matches!(cam.form, Some(Form::Setup(_) | Form::Op(_))) {
-                asked.apply |= form_block(ui, cam, selected, lists);
+                asked.apply |= form_block(ui, cam, selected, selected_profiles, lists);
             }
         }
     });
@@ -1645,6 +1818,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let listed = app.session.execute("cam.list", &json!({})).unwrap_or_default();
     let selected = selected_faces(app);
+    let selected_profiles = selected_profile_sketch(app);
     let library = library_listing(app, false);
     let lists = choices(app, &listed, &library);
     // Docked like the app's command dialogs: flush to the viewport's right edge, under the view
@@ -1657,7 +1831,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut cam = std::mem::take(&mut app.manufacture);
     let layout = app.ui.layout;
     if cam.open {
-        manufacture_window(ctx, layout, &mut cam, &listed, &lists, &selected, Dock { anchor: egui::pos2(right, top), max_height }, &mut asked);
+        manufacture_window(
+            ctx,
+            layout,
+            &mut cam,
+            &listed,
+            &lists,
+            &selected,
+            selected_profiles.as_ref(),
+            Dock { anchor: egui::pos2(right, top), max_height },
+            &mut asked,
+        );
     }
     if cam.tools_open {
         let beside = if cam.open { cam.panel.map_or(right - wide_width(), |r| r.left()) - 6.0 } else { right };
