@@ -42,6 +42,7 @@ c_smooth	false
 c_symmetry	false
 c_tangent	false
 cam	false
+cam_vcarve	false
 camera	false
 canvas	false
 capture	false

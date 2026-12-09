@@ -15,7 +15,7 @@ use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_text::{format as trf, tr};
 
-const TOOL_KINDS: [&str; 3] = ["flat", "ball", "drill"];
+const TOOL_KINDS: [&str; 4] = ["flat", "ball", "drill", "v"];
 const SIDES: [&str; 3] = ["outside", "inside", "on"];
 /// What a facing operation's boundary is, when no faces are picked.
 const FACE_BOUNDS: [&str; 3] = ["stock", "part", "sketch"];
@@ -35,6 +35,7 @@ pub enum OpKind {
     Contour,
     Pocket,
     Drill,
+    VCarve,
 }
 
 impl OpKind {
@@ -44,6 +45,7 @@ impl OpKind {
             OpKind::Contour => "cam.op.contour",
             OpKind::Pocket => "cam.op.pocket",
             OpKind::Drill => "cam.op.drill",
+            OpKind::VCarve => "cam.op.vcarve",
         }
     }
     fn title(self) -> &'static str {
@@ -52,6 +54,7 @@ impl OpKind {
             OpKind::Contour => "2D CONTOUR",
             OpKind::Pocket => "2D POCKET",
             OpKind::Drill => "DRILL",
+            OpKind::VCarve => "V-CARVE",
         }
     }
 }
@@ -74,6 +77,9 @@ pub struct ToolForm {
     pub kind: usize,
     pub diameter: String,
     pub flute_length: String,
+    /// A V bit's included angle (degrees) and tip diameter (mm).
+    pub included_angle: String,
+    pub tip_diameter: String,
     pub description: String,
     pub flutes: String,
     pub spindle_rpm: String,
@@ -143,6 +149,9 @@ pub struct OpForm {
     pub plunge_feed: String,
     pub top: String,
     pub bottom: String,
+    /// A V-carve's flat floor depth and its ring spacing.
+    pub depth_limit: String,
+    pub step: String,
     pub stepdown: String,
     pub stepover: String,
     pub side: usize,
@@ -461,7 +470,9 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             editing: None,
             name: String::new(),
             // Faces, and the stock a facing operation covers, give the heights themselves.
-            bottom: if faces.is_empty() && !(kind == OpKind::Face && has_bodies) { "-5 mm".into() } else { String::new() },
+            bottom: if kind != OpKind::VCarve && faces.is_empty() && !(kind == OpKind::Face && has_bodies) { "-5 mm".into() } else { String::new() },
+            depth_limit: String::new(),
+            step: String::new(),
             faces,
             sketch,
             profiles,
@@ -492,6 +503,8 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
                 kind: 0,
                 diameter: "6 mm".into(),
                 flute_length: String::new(),
+                included_angle: String::new(),
+                tip_diameter: String::new(),
                 description: String::new(),
                 flutes: "2".into(),
                 spindle_rpm: String::new(),
@@ -519,6 +532,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "cam.op.contour" => Some(op(OpKind::Contour)),
         "cam.op.pocket" => Some(op(OpKind::Pocket)),
         "cam.op.drill" => Some(op(OpKind::Drill)),
+        "cam.op.vcarve" => Some(op(OpKind::VCarve)),
         _ => None,
     };
     if id == "cam.toolpath" {
@@ -561,6 +575,18 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
             p.insert("kind".into(), json!(TOOL_KINDS.get(f.kind).copied().unwrap_or("flat")));
             if !f.flutes.trim().is_empty() {
                 p.insert("flutes".into(), json!(number("The number of flutes", &f.flutes)? as u64));
+            }
+            // A V bit's included angle and tip diameter; sent only for V tools.
+            if f.kind == 3 {
+                for (k, what, text) in
+                    [("included_angle", "The included angle", &f.included_angle), ("tip_diameter", "The tip diameter", &f.tip_diameter)]
+                {
+                    if !text.trim().is_empty() {
+                        p.insert(k.into(), json!(number(what, text)?));
+                    } else if f.editing {
+                        p.insert(k.into(), Value::Null);
+                    }
+                }
             }
             // An emptied value is cleared on a tool being edited.
             for (k, what, text) in [
@@ -690,6 +716,15 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
                     optional(&mut p, "ramp_angle", &f.ramp_angle);
                 }
                 OpKind::Drill => optional(&mut p, "peck", &f.peck),
+                OpKind::VCarve => {
+                    optional(&mut p, "depth_limit", &f.depth_limit);
+                    // A cleared step goes back to the default on an edit.
+                    if !f.step.trim().is_empty() {
+                        p.insert("step".into(), json!(f.step.trim()));
+                    } else if f.editing.is_some() {
+                        p.insert("step".into(), Value::Null);
+                    }
+                }
             }
             if !f.faces.is_empty() && f.editing.as_ref().is_none_or(|e| e.faces != f.faces) {
                 let faces: Vec<Value> = f.faces.iter().map(|(body, at)| json!({"body": body, "point": [at.x, at.y, at.z]})).collect();
@@ -734,6 +769,7 @@ pub fn tool_form(tool: &Value, library: bool) -> Option<Form> {
     let kind = match tool["kind"].as_str()? {
         "ball_endmill" => 1,
         "drill" => 2,
+        "v_bit" => 3,
         _ => 0,
     };
     Some(Form::Tool(Box::new(ToolForm {
@@ -743,6 +779,8 @@ pub fn tool_form(tool: &Value, library: bool) -> Option<Form> {
         kind,
         diameter: format!("{} mm", tool["diameter"].as_f64()?),
         flute_length: format!("{} mm", tool["flute_length"].as_f64()?),
+        included_angle: number("included_angle"),
+        tip_diameter: number("tip_diameter"),
         description: text(tool, "description"),
         flutes: number("flutes"),
         spindle_rpm: number("spindle_rpm"),
@@ -788,6 +826,7 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
         "contour" => OpKind::Contour,
         "pocket" => OpKind::Pocket,
         "drill" => OpKind::Drill,
+        "v-carve" => OpKind::VCarve,
         _ => return None,
     };
     let number = |v: &Value| v.as_f64().map(|x| x.to_string()).unwrap_or_default();
@@ -849,6 +888,8 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
         plunge_feed: number(&op["plunge_feed"]),
         top: text(op, "top"),
         bottom: text(op, "bottom"),
+        depth_limit: text(inputs, "depth_limit"),
+        step: text(inputs, "step"),
         stepdown: text(op, "stepdown"),
         stepover: text(inputs, "stepover"),
         side: SIDES.iter().position(|s| Some(*s) == inputs["side"].as_str()).unwrap_or(0),
@@ -1201,6 +1242,10 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], sele
             }
             choice(ui, "sc_cam_tool_kind", "Kind", &mut f.kind, &TOOL_KINDS);
             field(ui, "Diameter", &mut f.diameter, "6 mm");
+            if f.kind == 3 {
+                field(ui, "Included angle (deg)", &mut f.included_angle, "90");
+                field(ui, "Tip diameter (mm)", &mut f.tip_diameter, "0");
+            }
             field(ui, "Description", &mut f.description, "");
             field(ui, "Flute length", &mut f.flute_length, "3 × diameter");
             // Speed, flutes, chip load and feed belong together: feed = speed × flutes × chip load.
@@ -1303,8 +1348,13 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], sele
                 _ => ("the sketch plane", "-5 mm"),
             };
             field(ui, "Top", &mut f.top, top);
-            field(ui, "Bottom", &mut f.bottom, bottom);
-            if f.kind != OpKind::Drill {
+            if f.kind == OpKind::VCarve {
+                field(ui, "Depth limit", &mut f.depth_limit, "the flat floor depth");
+                field(ui, "Step", &mut f.step, "0.2 mm");
+            } else {
+                field(ui, "Bottom", &mut f.bottom, bottom);
+            }
+            if f.kind != OpKind::Drill && f.kind != OpKind::VCarve {
                 field(ui, "Stepdown", &mut f.stepdown, "half the tool diameter");
             }
             match f.kind {
@@ -1330,6 +1380,7 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], sele
                     field(ui, "Peck depth", &mut f.peck, "one pass");
                     field(ui, "Dwell (s)", &mut f.dwell, "0");
                 }
+                OpKind::VCarve => {}
             }
             if matches!(f.kind, OpKind::Contour | OpKind::Pocket) {
                 field(ui, "Ramp angle", &mut f.ramp_angle, "3 deg (0: plunge)");

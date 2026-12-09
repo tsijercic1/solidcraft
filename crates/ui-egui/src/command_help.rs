@@ -10,6 +10,7 @@ use crate::ui_kit::BackingTooltipExt as _;
 pub const DOCUMENTED: &[&str] = &[
     "appearance.assign",
     "assembly.bom",
+    "cam.op.vcarve",
     "canvas.decal",
     "canvas.edit",
     "canvas.insert",
