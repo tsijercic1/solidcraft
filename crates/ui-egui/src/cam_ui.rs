@@ -1597,7 +1597,7 @@ fn manufacture_window(
                                 ("Disable", "Leave this operation out of the program")
                             };
                             if ui.small_button(label).on_hover_text(tip).clicked() {
-                                asked.run.push(("cam.op.set_enabled", json!({ "setup": id, "op": op["id"], "enabled": !disabled })));
+                                asked.run.push(("cam.op.set_enabled", json!({ "setup": id, "op": op["id"], "enabled": disabled })));
                             }
                         });
                     }
